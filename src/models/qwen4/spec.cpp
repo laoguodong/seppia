@@ -350,7 +350,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
