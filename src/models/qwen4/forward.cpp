@@ -3347,6 +3347,9 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
 
     model::GraphCaptureResult replay{};
     if (allow_graph && graphs_enabled_) {
+        SEPPIA_CHECK(!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr ||
+                         state_->ple_active_slot == 0,
+                     "qwen4: captured PLE step requires staging slot zero");
         replay = model::capture_or_replay(step_graphs_, key, s, emit_body);
         if (replay.status == model::GraphReplay::fallback) emit_body();
         model::record_graph_result(metric, replay);

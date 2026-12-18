@@ -28,6 +28,7 @@
 #include <unistd.h>
 #if defined(__linux__) && defined(O_DIRECT)
 #include <linux/io_uring.h>
+#include <linux/version.h>
 #include <sys/syscall.h>
 #endif
 #endif
@@ -229,7 +230,11 @@ struct DirectUring {
             const uint32_t idx = tail & sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof(sqe));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
             sqe.opcode = IORING_OP_READ;
+#else
+            sqe.opcode = 22;
+#endif
             sqe.fd = fd;
             sqe.off = static_cast<uint64_t>(batch[i].aligned_offset_bytes);
             sqe.addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(batch[i].aligned_dst));

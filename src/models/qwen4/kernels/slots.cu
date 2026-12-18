@@ -1,3 +1,4 @@
+#include "models/qwen4/ple_hash.h"
 #include "models/qwen4/kernels.h"
 
 #include "core/check.h"
@@ -283,45 +284,10 @@ __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
                                                       const int32_t* __restrict__ prev_tokens,
                                                       const int8_t* __restrict__ tree_parent,
                                                       int row0, int dt, int head) {
-    const int n_prev = p.ngram_size - 1;
-    const int target_n = (head / p.heads_per_ngram) + 2;
-    const int32_t eos = p.eos_token_id;
-    const int32_t cur = tokens[row0 + dt];
-    const uint64_t c0 = static_cast<uint64_t>(
-        cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(p.fallback_token_id));
-    uint64_t mixed = c0 * p.multipliers[0];
-    bool cut = false;
-    int node = dt;
-    int prev_back = 0;
-    for (int s = 1; s < target_n; ++s) {
-        int32_t t = -1;
-        if (!cut) {
-            if (node >= 0) {
-                node = (tree_parent != nullptr && node < kernels::k_max_tree_nodes)
-                           ? static_cast<int>(tree_parent[node])
-                           : (node - 1);
-            }
-            if (node >= 0) {
-                t = tokens[row0 + node];
-            } else {
-                ++prev_back;
-                const int pi = n_prev - prev_back;
-                if (pi >= 0 && prev_tokens != nullptr) {
-                    t = prev_tokens[pi];
-                }
-            }
-        }
-        int64_t cs = eos;
-        if (cut || t < 0 || t == eos) {
-            cut = true;
-            cs = eos;
-        } else {
-            cs = static_cast<int64_t>(t);
-        }
-        mixed ^= static_cast<uint64_t>(cs) * p.multipliers[s];
-    }
-    return (mixed % static_cast<uint64_t>(p.head_vocab_sizes[head])) +
-           static_cast<uint64_t>(p.head_offsets[head]);
+    const int n_prev = prev_tokens != nullptr ? p.ngram_size - 1 : 0;
+    const int8_t* parents = dt < kernels::k_max_tree_nodes ? tree_parent : nullptr;
+    return ple_hash_row(p, p.fallback_token_id, tokens + row0, prev_tokens, n_prev, parents, dt,
+                        head);
 }
 
 template <weights::Storage k_fmt>

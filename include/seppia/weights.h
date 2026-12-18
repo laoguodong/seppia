@@ -103,7 +103,7 @@ enum class DenseFormat : uint8_t {
 
 static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
 
-inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, DenseFormat>>({
+inline constexpr auto k_dense_names = std::array<std::pair<std::string_view, DenseFormat>, 30>{{
     {"bf16", DenseFormat::bf16},
     {"fp8", DenseFormat::fp8},
     {"int8", DenseFormat::int8},
@@ -134,13 +134,13 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"iq2_s", DenseFormat::iq2_s},
     {"iq3_xxs", DenseFormat::iq3_xxs},
     {"iq3_s", DenseFormat::iq3_s},
-});
+}};
 static_assert(k_dense_names.size() == 30);
 
 using kernels::ExpertFormat;
 static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
 
-inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view, ExpertFormat>>({
+inline constexpr auto k_expert_names = std::array<std::pair<std::string_view, ExpertFormat>, 29>{{
     {"nvfp4", ExpertFormat::nvfp4},
     {"mxfp8", ExpertFormat::mxfp8},
     {"bf16", ExpertFormat::bf16},
@@ -170,7 +170,7 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"iq3_xxs", ExpertFormat::iq3_xxs},
     {"iq3_s", ExpertFormat::iq3_s},
     {"mxfp8_block32", ExpertFormat::mxfp8_block32},
-});
+}};
 static_assert(k_expert_names.size() == 29);
 
 enum class Exl3DenseMode : uint8_t {
@@ -179,10 +179,10 @@ enum class Exl3DenseMode : uint8_t {
 };
 
 inline constexpr auto k_exl3_dense_names =
-    std::to_array<std::pair<std::string_view, Exl3DenseMode>>({
+    std::array<std::pair<std::string_view, Exl3DenseMode>, 2>{{
         {"native", Exl3DenseMode::native},
         {"q8_0", Exl3DenseMode::q8_0},
-    });
+    }};
 
 using kernels::Exl3Codebook;
 using kernels::ExpertLayout;

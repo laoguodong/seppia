@@ -211,6 +211,11 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
         return open_host(std::move(pinned), make_disk_tier());
     }
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
+    if (cuda::is_integrated()) {
+        log::info("auto host KV parking disabled: integrated GPU shares host RAM (unified "
+                  "memory); use --kv-host-budget to force a pinned host tier");
+        return make_disk_tier();
+    }
 
     const std::size_t page_bytes = os::page_size_bytes();
     const std::size_t initial_budget_bytes = detail::resolve_auto_host_budget(

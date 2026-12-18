@@ -28,7 +28,7 @@ enum class Format : uint8_t {
     seal2,
 };
 
-inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view, Format>>({
+inline constexpr auto k_format_names = std::array<std::pair<std::string_view, Format>, 12>{{
     {"bf16", Format::bf16},
     {"fp8", Format::fp8},
     {"int8", Format::int8},
@@ -41,7 +41,7 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"seal42", Format::seal42},
     {"seal3", Format::seal3},
     {"seal2", Format::seal2},
-});
+}};
 
 inline constexpr std::size_t k_format_count = k_format_names.size();
 

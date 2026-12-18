@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <format>
+#include <spdlog/fmt/fmt.h>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -41,10 +41,10 @@ std::string format_scoped_graph(bool seen, int replays, bool is_off,
     if (!seen) return fallback ? fallback->format() : std::string("N/A");
     const std::string& r = reason.empty() ? std::string("unknown") : reason;
     if (replays > 0) {
-        if (is_off) return std::format("ON(replays={},partial={})", replays, r);
-        return std::format("ON(replays={})", replays);
+        if (is_off) return fmt::format("ON(replays={},partial={})", replays, r);
+        return fmt::format("ON(replays={})", replays);
     }
-    if (is_off) return std::format("OFF({})", r);
+    if (is_off) return fmt::format("OFF({})", r);
     return "ON";
 }
 
@@ -112,7 +112,7 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
     const double total_s = s.prefill_s + s.decode_s;
     const int safe_prompt = std::max(0, s.prompt_tokens);
     const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
-    std::string line = std::format(
+    std::string line = fmt::format(
         "[seppia:perf] decode_graph={} spec_graph={} mega_graph={} wide_suffix={} batch_tree={} "
         "l2_hints={} l2_persist={} prefill_gemm_pin={} sliding_l2_split={} moe_mma={} kv_format={} "
         "reuse={} reused={} prefilled={} generated={} accept={:.2f}/rnd prefill={:.3f}s "
@@ -122,7 +122,7 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
         s.reuse_mode, safe_reused, safe_prompt - safe_reused, s.generated_tokens, accept,
         s.prefill_s, s.decode_s, s.ttft_s, total_s);
     if (s.vram_total_bytes > 0) {
-        line += std::format(" vram={:.2f}/{:.2f}GiB",
+        line += fmt::format(" vram={:.2f}/{:.2f}GiB",
                             static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
                             static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
     }
@@ -241,7 +241,7 @@ void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
 std::string Gate::format() const {
     if (!seen.load(std::memory_order_acquire)) return "N/A";
     if (!off.load(std::memory_order_acquire)) return "ON";
-    return std::format("OFF({})", reason_str());
+    return fmt::format("OFF({})", reason_str());
 }
 
 void GraphStats::record_capture() noexcept {
@@ -300,10 +300,10 @@ std::string GraphStats::format() const {
     const int reps = replays.load(std::memory_order_relaxed);
     const bool is_off = off.load(std::memory_order_acquire);
     if (reps > 0) {
-        if (is_off) return std::format("ON(replays={},partial={})", reps, reason_str());
-        return std::format("ON(replays={})", reps);
+        if (is_off) return fmt::format("ON(replays={},partial={})", reps, reason_str());
+        return fmt::format("ON(replays={})", reps);
     }
-    if (is_off) return std::format("OFF({})", reason_str());
+    if (is_off) return fmt::format("OFF({})", reason_str());
     return "ON";
 }
 
@@ -508,7 +508,7 @@ std::string State::format_warnings() const {
     };
     for (const auto& [name, g] : gates) {
         if (g->warn_off.load(std::memory_order_acquire)) {
-            add_warn(std::format("{}=OFF({})", name, g->reason_str()));
+            add_warn(fmt::format("{}=OFF({})", name, g->reason_str()));
         }
     }
     {
@@ -522,7 +522,7 @@ std::string State::format_warnings() const {
                   [](const auto* a, const auto* b) { return a->first < b->first; });
         for (const auto* kv : entries) {
             const NoteEntry& info = kv->second;
-            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+            add_warn(fmt::format("{}(x{}: {})", kv->first, info.count,
                                  info.reason.empty() ? std::string_view("fallback")
                                                      : std::string_view(info.reason)));
         }
@@ -564,12 +564,12 @@ std::string format_warnings(const RequestScope& scope) {
         warns += item;
     };
     if (scope.decode_warn_off) {
-        add_warn(std::format("decode_graph=OFF({})",
+        add_warn(fmt::format("decode_graph=OFF({})",
                              scope.decode_off_reason.empty() ? std::string("unknown")
                                                              : scope.decode_off_reason));
     }
     if (scope.spec_warn_off) {
-        add_warn(std::format("spec_graph=OFF({})",
+        add_warn(fmt::format("spec_graph=OFF({})",
                              scope.spec_off_reason.empty() ? std::string("unknown")
                                                            : scope.spec_off_reason));
     }
@@ -580,7 +580,7 @@ std::string format_warnings(const RequestScope& scope) {
     };
     for (const auto& [name, sg] : scoped_graphs) {
         if (sg->warn_off) {
-            add_warn(std::format("{}=OFF({})", name,
+            add_warn(fmt::format("{}=OFF({})", name,
                                  sg->off_reason.empty() ? std::string("unknown") : sg->off_reason));
         }
     }
@@ -594,7 +594,7 @@ std::string format_warnings(const RequestScope& scope) {
         };
         for (const auto& [name, g] : gates) {
             if (g->warn_off.load(std::memory_order_acquire)) {
-                add_warn(std::format("{}=OFF({})", name, g->reason_str()));
+                add_warn(fmt::format("{}=OFF({})", name, g->reason_str()));
             }
         }
     }
@@ -610,20 +610,20 @@ std::string format_warnings(const RequestScope& scope) {
                   [](const auto* a, const auto* b) { return a->first < b->first; });
         for (const auto* kv : entries) {
             const NoteEntry& info = kv->second;
-            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+            add_warn(fmt::format("{}(x{}: {})", kv->first, info.count,
                                  info.reason.empty() ? std::string_view("fallback")
                                                      : std::string_view(info.reason)));
         }
     }
     for (int i = 0; i < scope.note_count; ++i) {
         const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
-        add_warn(std::format("{}(x{}: {})", e.tag, e.count,
+        add_warn(fmt::format("{}(x{}: {})", e.tag, e.count,
                              e.reason.empty() ? std::string_view("fallback")
                                               : std::string_view(e.reason)));
     }
     const int total_dropped = scope.dropped_notes + scope.dropped_counted_notes;
     if (total_dropped > 0) {
-        add_warn(std::format("notes_dropped(x{})", total_dropped));
+        add_warn(fmt::format("notes_dropped(x{})", total_dropped));
     }
     return warns;
 }

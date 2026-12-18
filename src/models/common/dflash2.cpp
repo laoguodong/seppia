@@ -1348,6 +1348,18 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       c0_ratio_(k_default_c0_ratio),
       last_stream_(stream),
       vram_reserve_bytes_(settings.vram_reserve_bytes) {
+    const bool low_bw = facts_.sms > 0 && facts_.sms <= 24 && facts_.mem_bw_gbps <= 256;
+    if (step_cost_ratio_ > 0.0f && low_bw) {
+        step_cost_ratio_ = 0.068f;
+        c0_ratio_ = 0.70f;
+    }
+    if (const auto v = env::floating("SEPPIA_DFLASH2_STEP_COST")) {
+        step_cost_ratio_ = std::max(0.0f, *v);
+    }
+    if (const auto v = env::floating("SEPPIA_DFLASH2_C0_RATIO")) {
+        c0_ratio_ = std::clamp(*v, 0.0f, 1.0f);
+    }
+    allow_tree_mode_ = env::flag("SEPPIA_DFLASH2_TREE").value_or(!low_bw);
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);

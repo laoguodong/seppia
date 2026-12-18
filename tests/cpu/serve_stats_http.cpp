@@ -4,6 +4,7 @@
 #include "qwen4_chat_fixture.h"
 #include "serve/auth.h"
 #include "serve/http.h"
+#include "serve/history.h"
 #include "serve/protocol.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -76,6 +78,34 @@ std::string inkling_reply(std::string_view thinking, std::string_view text) {
             .append(text).append(models::inkling2::k_end_message);
     }
     return s.append(models::inkling2::k_end_sampling);
+}
+
+void test_stats_telemetry_refresh() {
+    using namespace std::chrono_literals;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    const LiveStats live{};
+    SchedulerStats queue{};
+    {
+        ScopedEnv ram("SEPPIA_HOST_RAM_MB", "64");
+        const auto initial = serve::stats_json(live, queue);
+        SEPPIA_TEST_EQ(initial.at("system").at("ram_total_bytes").get<std::size_t>(), 64 * k_mib);
+        SEPPIA_TEST_CHECK(initial.at("active_job").is_null());
+    }
+    ScopedEnv ram("SEPPIA_HOST_RAM_MB", "96");
+    queue.running = 1;
+    queue.active.emplace();
+    queue.active->prompt_tokens = 5;
+    queue.active->generated_tokens = 7;
+    auto stats = serve::stats_json(live, queue);
+    SEPPIA_TEST_EQ(stats.at("active_job").at("generated_tokens").get<int>(), 7);
+    SEPPIA_TEST_EQ(stats.at("kv").at("used_tokens").get<int>(), 12);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (stats.at("system").at("ram_total_bytes").get<std::size_t>() != 96 * k_mib &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+        stats = serve::stats_json(live, queue);
+    }
+    SEPPIA_TEST_EQ(stats.at("system").at("ram_total_bytes").get<std::size_t>(), 96 * k_mib);
 }
 
 void test_http_endpoints_and_completions() {
@@ -1115,6 +1145,7 @@ void test_responses_reasoning_round_trip_and_prompt_render() {
 
 int main() {
     return seppia::test::run("serve_stats_http", [] {
+        test_stats_telemetry_refresh();
         test_http_endpoints_and_completions();
         test_queue_full_503();
         test_max_images_truncation();

@@ -622,8 +622,8 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size == seppia::kernels::k_max_tree_nodes && max_tokens_ == 7 &&
-               cfg_.selector_top_k <= 16;
+        return allow_tree_mode_ && cfg_.block_size == seppia::kernels::k_max_tree_nodes &&
+               max_tokens_ == 7 && cfg_.selector_top_k <= 16;
     }
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
@@ -772,6 +772,7 @@ class DFlash2 final : public draft::Drafter {
     bool graph_ready_ = false;
     bool tree_graph_ready_ = false;
 
+    bool allow_tree_mode_ = true;
     bool tree_mode_ = false;
     float tree_temp_ = 0.0f;
     float tree_depth_decay_ = 0.95f;

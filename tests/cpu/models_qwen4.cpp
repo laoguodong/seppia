@@ -531,6 +531,8 @@ void test_ple_direct_io_parity() {
             parallel_ids[i] = static_cast<int32_t>((i * 53u + 11u) % k_total_rows);
         }
         verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, false);
+        std::sort(parallel_ids.begin(), parallel_ids.end());
+        verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, false);
     }
 
     {

@@ -6,6 +6,7 @@ option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
 option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
 option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
+option(SEPPIA_PORTABLE_RUNTIME "Statically link libstdc++/libgcc and the CUDA runtime" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,6 +34,14 @@ if(SEPPIA_ENABLE_CUDA)
   list(REMOVE_DUPLICATES _seppia_120a_archs)
   if(_seppia_120a_archs AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     set(SEPPIA_HAS_SM120A_ENABLED ON)
+  endif()
+endif()
+
+set(SEPPIA_CUDART CUDA::cudart)
+if(SEPPIA_PORTABLE_RUNTIME)
+  set(SEPPIA_CUDART CUDA::cudart_static)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_link_options("$<$<LINK_LANGUAGE:CXX>:-static-libstdc++;-static-libgcc>")
   endif()
 endif()
 
@@ -402,7 +411,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/core/uploader.cpp
     src/core/vmm.cpp
   )
-  seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
+  seppia_link(seppia_core_cuda PUBLIC seppia_core_host ${SEPPIA_CUDART})
   if(SEPPIA_HAS_SM120A_ENABLED)
     set(_seppia_120_defs SEPPIA_HAS_SM120A=1)
     if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
@@ -753,6 +762,7 @@ if(SEPPIA_ENABLE_CUDA)
       seppia_text
       seppia_image
       seppia_engine_cuda
+      spdlog::spdlog
     )
     if(WIN32)
       target_sources(seppia PRIVATE src/cli/seppia.manifest)
@@ -932,7 +942,7 @@ if(SEPPIA_BUILD_TESTS)
   if(SEPPIA_ENABLE_CUDA)
     if(NOT WIN32)
       add_executable(vram_balloon tools/vram_balloon.cu)
-      target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
+      target_link_libraries(vram_balloon PRIVATE ${SEPPIA_CUDART})
       seppia_apply_warnings(vram_balloon)
     endif()
 

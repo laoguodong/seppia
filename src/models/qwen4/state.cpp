@@ -151,13 +151,12 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
         s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
     }
     s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
-    s.supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host);
+    s.supports_device_drafts = weights_ != nullptr && !weights_->embed_on_host &&
+                               (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr);
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
     s.supports_batch_trees =
-        s.supports_device_drafts &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
-        (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
+        s.supports_device_drafts && (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
     return s;
 }
 

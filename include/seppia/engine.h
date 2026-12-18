@@ -60,14 +60,14 @@ enum class CancelReason : uint8_t {
 };
 
 inline constexpr auto k_cancel_reason_names =
-    std::to_array<std::pair<std::string_view, CancelReason>>({
+    std::array<std::pair<std::string_view, CancelReason>, 6>{{
         {"none", CancelReason::none},
         {"stop_sequence", CancelReason::stop_sequence},
         {"client_disconnect", CancelReason::client_disconnect},
         {"admin", CancelReason::admin_cancel},
         {"timeout", CancelReason::timeout},
         {"shutdown", CancelReason::shutdown},
-    });
+    }};
 
 constexpr std::string_view name_of(CancelReason r) noexcept {
     return lookup_name(k_cancel_reason_names, r);
@@ -162,12 +162,12 @@ enum class ReuseMode : uint8_t {
     parked,
 };
 
-inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+inline constexpr auto k_reuse_names = std::array<std::pair<std::string_view, ReuseMode>, 4>{{
     {"none", ReuseMode::none},
     {"extend", ReuseMode::extend},
     {"checkpoint", ReuseMode::checkpoint},
     {"parked", ReuseMode::parked},
-});
+}};
 
 constexpr std::string_view name_of(ReuseMode m) noexcept { return lookup_name(k_reuse_names, m); }
 
@@ -178,12 +178,12 @@ enum class FinishReason : uint8_t {
     cancelled,
 };
 
-inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+inline constexpr auto k_finish_names = std::array<std::pair<std::string_view, FinishReason>, 4>{{
     {"stop", FinishReason::stop},
     {"length", FinishReason::length},
     {"ctx_limit", FinishReason::ctx_limit},
     {"cancelled", FinishReason::cancelled},
-});
+}};
 
 constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name(k_finish_names, r); }
 
@@ -230,10 +230,10 @@ enum class LoraMode : uint8_t {
     dynamic,
 };
 
-inline constexpr auto k_lora_mode_names = std::to_array<std::pair<std::string_view, LoraMode>>({
+inline constexpr auto k_lora_mode_names = std::array<std::pair<std::string_view, LoraMode>, 2>{{
     {"folded", LoraMode::folded},
     {"dynamic", LoraMode::dynamic},
-});
+}};
 
 constexpr std::string_view name_of(LoraMode m) noexcept {
     return lookup_name(k_lora_mode_names, m);
