@@ -3,7 +3,7 @@ name: CI (Linux + Windows CPU)
 on:
   pull_request:
   push:
-    branches: [main, ci/linux-cpu-ccache]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -63,6 +63,7 @@ jobs:
           echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
 
       - name: Restore Linux CPU compiler cache
         if: runner.os == 'Linux'
@@ -98,7 +99,7 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             ccache -z
-            cmake --build --preset cpu-tests --parallel
+            time -p cmake --build --preset cpu-tests --parallel
             ccache -s
           else
             cmake --preset cpu-tests -DSEPPIA_WARNINGS_AS_ERRORS=ON
@@ -142,6 +143,7 @@ jobs:
           echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
 
       - name: Restore Linux ASan compiler cache
         uses: actions/cache@v4
@@ -160,7 +162,8 @@ jobs:
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset cpu-asan --parallel
+          ccache -z
+          time -p cmake --build --preset cpu-asan --parallel
           ccache -s
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
@@ -205,6 +208,7 @@ jobs:
           echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
 
       - name: Restore Linux TSan compiler cache
         uses: actions/cache@v4
@@ -223,7 +227,8 @@ jobs:
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset cpu-tsan --parallel
+          ccache -z
+          time -p cmake --build --preset cpu-tsan --parallel
           ccache -s
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
