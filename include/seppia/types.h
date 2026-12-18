@@ -99,12 +99,12 @@ enum class PleIoPreference : uint8_t {
 };
 
 inline constexpr auto k_ple_io_names =
-    std::to_array<std::pair<std::string_view, PleIoPreference>>({
+    std::array<std::pair<std::string_view, PleIoPreference>, 4>{{
         {"auto", PleIoPreference::auto_pick},
         {"direct", PleIoPreference::direct},
         {"mmap", PleIoPreference::mmap},
         {"ram", PleIoPreference::ram},
-    });
+    }};
 
 constexpr std::string_view name_of(PleIoPreference p) noexcept {
     return lookup_name(k_ple_io_names, p);

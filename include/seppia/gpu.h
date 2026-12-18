@@ -30,16 +30,16 @@ enum class Preset : uint8_t {
     none,
 };
 
-inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view, Preset>>({
+inline constexpr auto k_preset_names = std::array<std::pair<std::string_view, Preset>, 5>{{
     {"auto", Preset::auto_pick},
     {"3090", Preset::rtx_3090},
     {"4090", Preset::rtx_4090},
     {"5090", Preset::rtx_5090},
     {"none", Preset::none},
-});
+}};
 
 inline constexpr auto k_vision_format_names =
-    std::to_array<std::pair<std::string_view, VisionFormat>>({
+    std::array<std::pair<std::string_view, VisionFormat>, 6>{{
         {"auto", VisionFormat::auto_pick},
         {"bf16", VisionFormat::bf16},
         {"fp8", VisionFormat::fp8},
@@ -48,14 +48,14 @@ inline constexpr auto k_vision_format_names =
         {"nvfp4", VisionFormat::nvfp4},
         {"int4", VisionFormat::int4},
         {"w4a8", VisionFormat::int4},
-    });
+    }};
 
 inline constexpr auto k_vision_mode_names =
-    std::to_array<std::pair<std::string_view, VisionMode>>({
+    std::array<std::pair<std::string_view, VisionMode>, 3>{{
         {"off", VisionMode::off},
         {"resident", VisionMode::resident},
         {"dynamic", VisionMode::dynamic},
-    });
+    }};
 
 enum class CtxMode : uint8_t {
     fixed,

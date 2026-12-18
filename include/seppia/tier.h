@@ -42,11 +42,11 @@ enum class CacheIsolation : uint8_t {
 };
 
 inline constexpr auto k_cache_isolation_names =
-    std::to_array<std::pair<std::string_view, CacheIsolation>>({
+    std::array<std::pair<std::string_view, CacheIsolation>, 3>{{
         {"global", CacheIsolation::global},
         {"tenant", CacheIsolation::tenant},
         {"off", CacheIsolation::off},
-    });
+    }};
 
 constexpr std::string_view name_of(CacheIsolation mode) noexcept {
     return lookup_name(k_cache_isolation_names, mode);
@@ -67,11 +67,11 @@ enum class RecurrentStateDtype : uint8_t {
 };
 
 inline constexpr auto k_recurrent_state_dtype_names =
-    std::to_array<std::pair<std::string_view, RecurrentStateDtype>>({
+    std::array<std::pair<std::string_view, RecurrentStateDtype>, 3>{{
         {"fp32", RecurrentStateDtype::fp32},
         {"fp16", RecurrentStateDtype::fp16},
         {"bf16", RecurrentStateDtype::bf16},
-    });
+    }};
 
 constexpr std::string_view name_of(RecurrentStateDtype dtype) noexcept {
     return lookup_name(k_recurrent_state_dtype_names, dtype);

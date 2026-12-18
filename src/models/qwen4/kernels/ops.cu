@@ -1,3 +1,4 @@
+#include "models/qwen4/ple_hash.h"
 #include "models/qwen4/kernels.h"
 #include "models/common/hybrid_ops_device.cuh"
 
@@ -804,44 +805,9 @@ __device__ __forceinline__ uint64_t ple_hash_row_id(const PleDeviceParams& p,
                                                     const int32_t* __restrict__ prev_tokens,
                                                     const int8_t* __restrict__ tree_parent,
                                                     int tok_idx, int head) {
-    const int n_gram = p.ngram_size;
-    const int n_prev = n_gram - 1;
-    const int target_n = (head / p.heads_per_ngram) + 2;
-    const int32_t eos = p.eos_token_id;
-    const int32_t cur = tokens[tok_idx];
-    const uint64_t c0 = static_cast<uint64_t>(
-        cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(p.fallback_token_id));
-    uint64_t mixed = c0 * p.multipliers[0];
-    bool cut = false;
-    int node = tok_idx;
-    int prev_back = 0;
-    for (int s = 1; s < target_n; ++s) {
-        int32_t t = -1;
-        if (!cut) {
-            if (node >= 0) {
-                node = (tree_parent != nullptr) ? static_cast<int>(tree_parent[node]) : (node - 1);
-            }
-            if (node >= 0) {
-                t = tokens[node];
-            } else {
-                ++prev_back;
-                const int pi = n_prev - prev_back;
-                if (pi >= 0 && prev_tokens != nullptr) {
-                    t = prev_tokens[pi];
-                }
-            }
-        }
-        int64_t cs = eos;
-        if (cut || t < 0 || t == eos) {
-            cut = true;
-            cs = eos;
-        } else {
-            cs = static_cast<int64_t>(t);
-        }
-        mixed ^= static_cast<uint64_t>(cs) * p.multipliers[s];
-    }
-    return (mixed % static_cast<uint64_t>(p.head_vocab_sizes[head])) +
-           static_cast<uint64_t>(p.head_offsets[head]);
+    const int n_prev = prev_tokens != nullptr ? p.ngram_size - 1 : 0;
+    return ple_hash_row(p, p.fallback_token_id, tokens, prev_tokens, n_prev, tree_parent, tok_idx,
+                        head);
 }
 
 constexpr int k_ple_uva_warps = 4;

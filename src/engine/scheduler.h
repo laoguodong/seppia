@@ -64,6 +64,7 @@ struct JobSnapshot {
     double elapsed_s = 0.0;
     double queue_wait_s = 0.0;
     double tok_s = 0.0;
+    double decode_s = 0.0;
     bool cancel_requested = false;
 };
 
@@ -174,6 +175,7 @@ struct SchedulerStats {
     int waiting = 0;
     int running = 0;
     int max_queue = 0;
+    std::optional<JobSnapshot> active = std::nullopt;
 };
 
 class Scheduler {

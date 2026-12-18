@@ -27,14 +27,14 @@ enum class Kind : uint8_t {
     hybrid,
 };
 
-inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
+inline constexpr auto k_kind_names = std::array<std::pair<std::string_view, Kind>, 6>{{
     {"none", Kind::none},
     {"dspark", Kind::dspark},
     {"dflash2", Kind::dflash2},
     {"mtp", Kind::mtp},
     {"suffix", Kind::suffix},
     {"hybrid", Kind::hybrid},
-});
+}};
 
 enum class Mode : uint8_t {
     distribution,
