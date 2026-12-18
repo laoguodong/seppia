@@ -3,7 +3,7 @@ name: CI (Linux + Windows CPU)
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, test/qwen4-seg-latest-ci]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
