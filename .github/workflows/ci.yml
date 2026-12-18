@@ -3,7 +3,7 @@ name: CI (Linux + Windows CPU)
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/linux-cpu-ccache]
   workflow_dispatch:
 
 concurrency:
