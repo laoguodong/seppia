@@ -1279,8 +1279,8 @@ __device__ __forceinline__ void decode_s8tc_word4(uint32_t word, float dw, float
 
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(128)
-repack_row_major_to_q4_tiles_kernel(weights::Dense w, int max_rows,
-                                    Q4BlockTile* __restrict__ dst_tiles) {
+repack_row_major_to_q4_tiles_kernel(weights::Dense w, const int32_t* __restrict__ row_map,
+                                    int max_rows, Q4BlockTile* __restrict__ dst_tiles) {
     using Tile = seppia::kernels::dense::WeightTile<Fmt>;
     const int n_blks = w.cols >> 5;
     const int n_tiles = (max_rows + 15) >> 4;
@@ -1299,15 +1299,17 @@ repack_row_major_to_q4_tiles_kernel(weights::Dense w, int max_rows,
         float v_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float v_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (r < max_rows) {
-            const float rs = Tile::load_row_scale(w, r);
+            const int phys = (row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(row_map + r)
+                                                  : r;
+            const float rs = Tile::load_row_scale(w, phys);
             float buf8[8];
             const typename Tile::BlockState st_lo =
-                Tile::load_block(w, r, col_lo / Tile::k_block_k);
+                Tile::load_block(w, phys, col_lo / Tile::k_block_k);
             Tile::decode8_f32(st_lo, col_lo % Tile::k_block_k, buf8);
 #pragma unroll
             for (int j = 0; j < 4; ++j) v_lo[j] = (hi4 ? buf8[4 + j] : buf8[j]) * rs;
             const typename Tile::BlockState st_hi =
-                Tile::load_block(w, r, col_hi / Tile::k_block_k);
+                Tile::load_block(w, phys, col_hi / Tile::k_block_k);
             Tile::decode8_f32(st_hi, col_hi % Tile::k_block_k, buf8);
 #pragma unroll
             for (int j = 0; j < 4; ++j) v_hi[j] = (hi4 ? buf8[4 + j] : buf8[j]) * rs;
@@ -1325,7 +1327,8 @@ repack_row_major_to_q4_tiles_kernel(weights::Dense w, int max_rows,
 
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(128)
-repack_s8tc_to_q4_tiles_kernel(const uint8_t* __restrict__ src_tiles, int max_rows, int cols,
+repack_s8tc_to_q4_tiles_kernel(const uint8_t* __restrict__ src_tiles,
+                               const int32_t* __restrict__ row_map, int max_rows, int cols,
                                Q4BlockTile* __restrict__ dst_tiles) {
     constexpr std::size_t k_tb = seppia::kernels::dense::detail::s8tc_tile_bytes_ct<Fmt>();
     const int n_blks = cols >> 5;
@@ -1337,28 +1340,56 @@ repack_s8tc_to_q4_tiles_kernel(const uint8_t* __restrict__ src_tiles, int max_ro
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int gid = lane >> 2;
     const int gth = lane & 3;
-    const uint8_t* tile_ptr =
-        src_tiles + (static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) +
-                     static_cast<std::size_t>(blk)) *
-                        k_tb;
-
-    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-    float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
-    seppia::kernels::dense::detail::unpack_s8tc_tile<Fmt, seppia::kernels::l2::Evict::none>(
-        tile_ptr, lane, gid, 0ULL, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
-
     const int r0 = tile_idx * 16 + gid;
+    const int phys0 = (row_map != nullptr && r0 < max_rows)
+                          ? seppia::kernels::ld_ro_weight_i32(row_map + r0)
+                          : r0;
+    const int phys1 = (row_map != nullptr && r0 + 8 < max_rows)
+                          ? seppia::kernels::ld_ro_weight_i32(row_map + r0 + 8)
+                          : (r0 + 8);
     float v0_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float v0_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float v1_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float v1_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (r0 < max_rows) {
-        decode_s8tc_word4<Fmt>(a0, dw0, dm0, false, v0_lo);
-        decode_s8tc_word4<Fmt>(a2, dw0, dm0, true, v0_hi);
-    }
-    if (r0 + 8 < max_rows) {
-        decode_s8tc_word4<Fmt>(a1, dw1, dm1, false, v1_lo);
-        decode_s8tc_word4<Fmt>(a3, dw1, dm1, true, v1_hi);
+    auto decode_phys = [&](int phys, float (&v_lo)[4], float (&v_hi)[4]) {
+        const int src_tile = phys >> 4;
+        const int r_in_tile = phys & 15;
+        const int sgid = r_in_tile & 7;
+        const bool is_hi = (r_in_tile >> 3) != 0;
+        const int t_lane = sgid * 4 + gth;
+        const uint8_t* tile_ptr =
+            src_tiles + (static_cast<std::size_t>(src_tile) * static_cast<std::size_t>(n_blks) +
+                         static_cast<std::size_t>(blk)) *
+                            k_tb;
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+        seppia::kernels::dense::detail::unpack_s8tc_tile<Fmt, seppia::kernels::l2::Evict::none>(
+            tile_ptr, t_lane, sgid, 0ULL, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+        decode_s8tc_word4<Fmt>(is_hi ? a1 : a0, is_hi ? dw1 : dw0, is_hi ? dm1 : dm0, false, v_lo);
+        decode_s8tc_word4<Fmt>(is_hi ? a3 : a2, is_hi ? dw1 : dw0, is_hi ? dm1 : dm0, true, v_hi);
+    };
+    if (row_map == nullptr ||
+        ((r0 + 8 < max_rows) && (phys1 == phys0 + 8) && ((phys0 & 15) == gid))) {
+        const int src_tile = phys0 >> 4;
+        const uint8_t* tile_ptr =
+            src_tiles + (static_cast<std::size_t>(src_tile) * static_cast<std::size_t>(n_blks) +
+                         static_cast<std::size_t>(blk)) *
+                            k_tb;
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+        seppia::kernels::dense::detail::unpack_s8tc_tile<Fmt, seppia::kernels::l2::Evict::none>(
+            tile_ptr, lane, gid, 0ULL, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+        if (r0 < max_rows) {
+            decode_s8tc_word4<Fmt>(a0, dw0, dm0, false, v0_lo);
+            decode_s8tc_word4<Fmt>(a2, dw0, dm0, true, v0_hi);
+        }
+        if (r0 + 8 < max_rows) {
+            decode_s8tc_word4<Fmt>(a1, dw1, dm1, false, v1_lo);
+            decode_s8tc_word4<Fmt>(a3, dw1, dm1, true, v1_hi);
+        }
+    } else {
+        if (r0 < max_rows) decode_phys(phys0, v0_lo, v0_hi);
+        if (r0 + 8 < max_rows) decode_phys(phys1, v1_lo, v1_hi);
     }
     uint32_t q0 = 0u, q1 = 0u;
     float d0 = 0.0f, d1 = 0.0f;
@@ -1942,7 +1973,7 @@ q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, in
                           int m, int top_k, const int32_t* __restrict__ q8_qs,
                           const float* __restrict__ q8_d, float* __restrict__ stage_vals,
                           int32_t* __restrict__ stage_ids, int q4_blocks, int total_chunks,
-                          uint32_t zero_opaque) {
+                          int skip_at_tile, int skip_delta_tiles, uint32_t zero_opaque) {
     constexpr int k_groups = 2;
     constexpr int k_warps_per_grp = 4;
     constexpr int k_threads = k_groups * k_warps_per_grp * 32;
@@ -1999,9 +2030,12 @@ q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, in
         }
 
         if (tile_valid) {
+            const int phys_tile = (skip_at_tile > 0 && tile_idx >= skip_at_tile)
+                                      ? (tile_idx + skip_delta_tiles)
+                                      : tile_idx;
             const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
             const uint8_t* row_base = reinterpret_cast<const uint8_t*>(q4_tiles) +
-                                      static_cast<std::size_t>(tile_idx) *
+                                      static_cast<std::size_t>(phys_tile) *
                                           static_cast<std::size_t>(nblocks) * k_q4_tile_bytes;
             const auto* pairs = reinterpret_cast<const Q4BlockTile2K*>(row_base);
 #pragma unroll 1
@@ -4435,16 +4469,17 @@ bool supports_compact_q4_head_base(const weights::Dense& w) noexcept {
 }
 
 template <weights::DenseFormat Fmt>
-void launch_repack_row_major_fmt(const weights::Dense& w, int max_rows, Q4BlockTile* dst,
-                                 dim3 grid, Stream stream) {
-    repack_row_major_to_q4_tiles_kernel<Fmt><<<grid, 128, 0, stream>>>(w, max_rows, dst);
+void launch_repack_row_major_fmt(const weights::Dense& w, const int32_t* prefix_row_map,
+                                 int max_rows, Q4BlockTile* dst, dim3 grid, Stream stream) {
+    repack_row_major_to_q4_tiles_kernel<Fmt><<<grid, 128, 0, stream>>>(
+        w, prefix_row_map, max_rows, dst);
 }
 
 template <weights::DenseFormat Fmt>
-void launch_repack_s8tc_fmt(const weights::Dense& w, int max_rows, Q4BlockTile* dst, dim3 grid,
-                            Stream stream) {
+void launch_repack_s8tc_fmt(const weights::Dense& w, const int32_t* prefix_row_map, int max_rows,
+                            Q4BlockTile* dst, dim3 grid, Stream stream) {
     repack_s8tc_to_q4_tiles_kernel<Fmt><<<grid, 128, 0, stream>>>(
-        static_cast<const uint8_t*>(w.data), max_rows, w.cols, dst);
+        static_cast<const uint8_t*>(w.data), prefix_row_map, max_rows, w.cols, dst);
 }
 
 template <weights::DenseFormat Fmt>
@@ -4862,7 +4897,8 @@ void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_by
     }
 }
 
-void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream) {
+void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream,
+                          const int32_t* prefix_row_map) {
     SEPPIA_CHECK(w.data != nullptr && dst_q4_tiles != nullptr && supports_compact_q4_head(w) &&
                      max_rows > 0 && max_rows <= w.rows,
                  "dflash2::repack_to_q4_tiles: invalid descriptor");
@@ -4873,50 +4909,50 @@ void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tile
     using F = weights::DenseFormat;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         switch (w.format) {
-            case F::q4_0: launch_repack_s8tc_fmt<F::q4_0>(w, max_rows, dst, grid, stream); break;
-            case F::q5_0: launch_repack_s8tc_fmt<F::q5_0>(w, max_rows, dst, grid, stream); break;
-            case F::q8_0: launch_repack_s8tc_fmt<F::q8_0>(w, max_rows, dst, grid, stream); break;
-            case F::q3_k: launch_repack_s8tc_fmt<F::q3_k>(w, max_rows, dst, grid, stream); break;
-            case F::q4_k: launch_repack_s8tc_fmt<F::q4_k>(w, max_rows, dst, grid, stream); break;
-            case F::q5_k: launch_repack_s8tc_fmt<F::q5_k>(w, max_rows, dst, grid, stream); break;
-            case F::q6_k: launch_repack_s8tc_fmt<F::q6_k>(w, max_rows, dst, grid, stream); break;
-            case F::iq4_nl: launch_repack_s8tc_fmt<F::iq4_nl>(w, max_rows, dst, grid, stream); break;
-            case F::iq4_xs: launch_repack_s8tc_fmt<F::iq4_xs>(w, max_rows, dst, grid, stream); break;
-            case F::iq3_xxs: launch_repack_s8tc_fmt<F::iq3_xxs>(w, max_rows, dst, grid, stream); break;
-            case F::iq3_s: launch_repack_s8tc_fmt<F::iq3_s>(w, max_rows, dst, grid, stream); break;
+            case F::q4_0: launch_repack_s8tc_fmt<F::q4_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q5_0: launch_repack_s8tc_fmt<F::q5_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q8_0: launch_repack_s8tc_fmt<F::q8_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q3_k: launch_repack_s8tc_fmt<F::q3_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q4_k: launch_repack_s8tc_fmt<F::q4_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q5_k: launch_repack_s8tc_fmt<F::q5_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q6_k: launch_repack_s8tc_fmt<F::q6_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq4_nl: launch_repack_s8tc_fmt<F::iq4_nl>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq4_xs: launch_repack_s8tc_fmt<F::iq4_xs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq3_xxs: launch_repack_s8tc_fmt<F::iq3_xxs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq3_s: launch_repack_s8tc_fmt<F::iq3_s>(w, prefix_row_map, max_rows, dst, grid, stream); break;
             default: SEPPIA_CHECK(false, "dflash2::repack_to_q4_tiles: unsupported s8tc format");
         }
     } else {
         switch (w.format) {
-            case F::bf16: launch_repack_row_major_fmt<F::bf16>(w, max_rows, dst, grid, stream); break;
-            case F::fp8: launch_repack_row_major_fmt<F::fp8>(w, max_rows, dst, grid, stream); break;
-            case F::int8: launch_repack_row_major_fmt<F::int8>(w, max_rows, dst, grid, stream); break;
-            case F::int4: launch_repack_row_major_fmt<F::int4>(w, max_rows, dst, grid, stream); break;
-            case F::mxfp8: launch_repack_row_major_fmt<F::mxfp8>(w, max_rows, dst, grid, stream); break;
-            case F::mxfp8_block32: launch_repack_row_major_fmt<F::mxfp8_block32>(w, max_rows, dst, grid, stream); break;
-            case F::fp8_block: launch_repack_row_major_fmt<F::fp8_block>(w, max_rows, dst, grid, stream); break;
-            case F::nvfp4: launch_repack_row_major_fmt<F::nvfp4>(w, max_rows, dst, grid, stream); break;
-            case F::q4_0: launch_repack_row_major_fmt<F::q4_0>(w, max_rows, dst, grid, stream); break;
-            case F::q4_1: launch_repack_row_major_fmt<F::q4_1>(w, max_rows, dst, grid, stream); break;
-            case F::q5_0: launch_repack_row_major_fmt<F::q5_0>(w, max_rows, dst, grid, stream); break;
-            case F::q5_1: launch_repack_row_major_fmt<F::q5_1>(w, max_rows, dst, grid, stream); break;
-            case F::q8_0: launch_repack_row_major_fmt<F::q8_0>(w, max_rows, dst, grid, stream); break;
-            case F::q2_k: launch_repack_row_major_fmt<F::q2_k>(w, max_rows, dst, grid, stream); break;
-            case F::q3_k: launch_repack_row_major_fmt<F::q3_k>(w, max_rows, dst, grid, stream); break;
-            case F::q4_k: launch_repack_row_major_fmt<F::q4_k>(w, max_rows, dst, grid, stream); break;
-            case F::q5_k: launch_repack_row_major_fmt<F::q5_k>(w, max_rows, dst, grid, stream); break;
-            case F::q6_k: launch_repack_row_major_fmt<F::q6_k>(w, max_rows, dst, grid, stream); break;
-            case F::iq4_nl: launch_repack_row_major_fmt<F::iq4_nl>(w, max_rows, dst, grid, stream); break;
-            case F::iq4_xs: launch_repack_row_major_fmt<F::iq4_xs>(w, max_rows, dst, grid, stream); break;
-            case F::mxfp4: launch_repack_row_major_fmt<F::mxfp4>(w, max_rows, dst, grid, stream); break;
-            case F::q2_0: launch_repack_row_major_fmt<F::q2_0>(w, max_rows, dst, grid, stream); break;
-            case F::iq1_s: launch_repack_row_major_fmt<F::iq1_s>(w, max_rows, dst, grid, stream); break;
-            case F::iq1_m: launch_repack_row_major_fmt<F::iq1_m>(w, max_rows, dst, grid, stream); break;
-            case F::iq2_xxs: launch_repack_row_major_fmt<F::iq2_xxs>(w, max_rows, dst, grid, stream); break;
-            case F::iq2_xs: launch_repack_row_major_fmt<F::iq2_xs>(w, max_rows, dst, grid, stream); break;
-            case F::iq2_s: launch_repack_row_major_fmt<F::iq2_s>(w, max_rows, dst, grid, stream); break;
-            case F::iq3_xxs: launch_repack_row_major_fmt<F::iq3_xxs>(w, max_rows, dst, grid, stream); break;
-            case F::iq3_s: launch_repack_row_major_fmt<F::iq3_s>(w, max_rows, dst, grid, stream); break;
+            case F::bf16: launch_repack_row_major_fmt<F::bf16>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::fp8: launch_repack_row_major_fmt<F::fp8>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::int8: launch_repack_row_major_fmt<F::int8>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::int4: launch_repack_row_major_fmt<F::int4>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::mxfp8: launch_repack_row_major_fmt<F::mxfp8>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::mxfp8_block32: launch_repack_row_major_fmt<F::mxfp8_block32>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::fp8_block: launch_repack_row_major_fmt<F::fp8_block>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::nvfp4: launch_repack_row_major_fmt<F::nvfp4>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q4_0: launch_repack_row_major_fmt<F::q4_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q4_1: launch_repack_row_major_fmt<F::q4_1>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q5_0: launch_repack_row_major_fmt<F::q5_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q5_1: launch_repack_row_major_fmt<F::q5_1>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q8_0: launch_repack_row_major_fmt<F::q8_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q2_k: launch_repack_row_major_fmt<F::q2_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q3_k: launch_repack_row_major_fmt<F::q3_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q4_k: launch_repack_row_major_fmt<F::q4_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q5_k: launch_repack_row_major_fmt<F::q5_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q6_k: launch_repack_row_major_fmt<F::q6_k>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq4_nl: launch_repack_row_major_fmt<F::iq4_nl>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq4_xs: launch_repack_row_major_fmt<F::iq4_xs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::mxfp4: launch_repack_row_major_fmt<F::mxfp4>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::q2_0: launch_repack_row_major_fmt<F::q2_0>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq1_s: launch_repack_row_major_fmt<F::iq1_s>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq1_m: launch_repack_row_major_fmt<F::iq1_m>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq2_xxs: launch_repack_row_major_fmt<F::iq2_xxs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq2_xs: launch_repack_row_major_fmt<F::iq2_xs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq2_s: launch_repack_row_major_fmt<F::iq2_s>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq3_xxs: launch_repack_row_major_fmt<F::iq3_xxs>(w, prefix_row_map, max_rows, dst, grid, stream); break;
+            case F::iq3_s: launch_repack_row_major_fmt<F::iq3_s>(w, prefix_row_map, max_rows, dst, grid, stream); break;
             default: SEPPIA_CHECK(false, "dflash2::repack_to_q4_tiles: unsupported row_major format");
         }
     }
@@ -4953,12 +4989,14 @@ int pick_q4_wave_blocks(int prefix_vocab, int q4_blocks, int warps) noexcept {
 template <int MB>
 void launch_q4_topk_ksplit(const Q4BlockTile* q4_tiles, int k, int prefix_vocab, int m, int top_k,
                            const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
-                           int32_t* stage_ids, int q4_blocks, int total_chunks, Stream stream) {
+                           int32_t* stage_ids, int q4_blocks, int total_chunks, int skip_at_tile,
+                           int skip_delta_tiles, Stream stream) {
     const int active_blocks = pick_q4_wave_blocks(prefix_vocab, q4_blocks, 2);
     CUDA_CHECK(pdl_launch(q4_topk_mma_ksplit_kernel<MB>,
                           dim3(static_cast<unsigned>(active_blocks)), dim3(256), 0, stream,
                           pdl_device_enabled(), q4_tiles, k, prefix_vocab, m, top_k, q8_qs_ws,
-                          q8_d_ws, stage_vals, stage_ids, q4_blocks, total_chunks, 0u));
+                          q8_d_ws, stage_vals, stage_ids, q4_blocks, total_chunks, skip_at_tile,
+                          skip_delta_tiles, 0u));
 }
 
 template <int MM>
@@ -4994,14 +5032,16 @@ void prewarm_topk_attributes() {
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
                      const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
-                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream) {
+                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream,
+                     int skip_at_tile, int skip_delta_tiles) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && q4_tiles != nullptr && hot_w.data != nullptr &&
                      q8_qs_ws != nullptr && q8_d_ws != nullptr && stage_vals != nullptr &&
                      stage_ids != nullptr,
                  "dflash2::q4_lm_head_topk: null pointer");
     SEPPIA_CHECK(supports_q4_lm_head_topk(hot_w, m, top_k) && k == hot_w.cols &&
-                     prefix_vocab > 0 && prefix_vocab <= total_vocab && total_vocab <= hot_w.rows,
+                     prefix_vocab > 0 && prefix_vocab <= total_vocab && total_vocab <= hot_w.rows &&
+                     skip_at_tile >= 0 && skip_delta_tiles >= 0,
                  "dflash2::q4_lm_head_topk: invalid shape");
     const int nblocks = k >> 5;
     const bool pdl = pdl_device_enabled();
@@ -5021,16 +5061,20 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
                               pdl, x_p, chunk, k, nblocks, qs_p, d_p, 0u));
         if (chunk <= 8) {
             launch_q4_topk_ksplit<1>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else if (chunk <= 16) {
             launch_q4_topk_ksplit<2>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else if (chunk <= 24) {
             launch_q4_topk_ksplit<3>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else {
             launch_q4_topk_ksplit<4>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         }
         launch_q4_hot_tail(x_p, chunk, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks,
                            hot_blocks, total_chunks, sv_p, si_p, stream);

@@ -272,7 +272,8 @@ void test_dflash2_discovery_and_suffix_policy() {
 
 void test_shortlist_tier_plan_and_compact_q4_policy() {
     static_assert(k_shortlist_tier0 == 98304);
-    static_assert(k_max_shortlist_tiers == 4);
+    static_assert(k_max_prefix_shortlist_tiers == 4);
+    static_assert(k_max_shortlist_tiers == 7);
 
     const ShortlistTierPlan p_qwen = plan_shortlist_tiers(248320, 16);
     SEPPIA_TEST_EQ(p_qwen.count, 4);
