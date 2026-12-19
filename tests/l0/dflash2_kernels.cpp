@@ -1348,6 +1348,145 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
     }
 }
 
+void test_q4_lm_head_topk_gap_remap(GpuContext& ctx) {
+    Rng rng(782);
+    constexpr int rows = 192;
+    constexpr int cols = 2304;
+    constexpr int prefix_vocab = 64;
+    constexpr int total_vocab = 96;
+    constexpr int gap_rows = 32;
+    constexpr int skip_at_tile = 2;
+    constexpr int skip_delta_tiles = gap_rows / 16;
+    constexpr int m = 7;
+    constexpr int top_k = 8;
+
+    auto weights_f = randn_bf16(rng, rows * cols, 0.12);
+    auto gap_weights_f = weights_f;
+    const auto x_f = randn_bf16(rng, m * cols, 0.25);
+    std::vector<int32_t> vocab_row_map(total_vocab);
+    for (int row = 0; row < 32; ++row) {
+        vocab_row_map[static_cast<std::size_t>(row)] = row;
+        vocab_row_map[static_cast<std::size_t>(32 + row)] = 96 + row;
+        vocab_row_map[static_cast<std::size_t>(64 + row)] = 128 + row;
+    }
+    for (int sample = 0; sample < m; ++sample) {
+        const int token = (sample * 7 + 9) % total_vocab;
+        const int weight_row = vocab_row_map[static_cast<std::size_t>(token)];
+        for (int col = 0; col < cols; ++col) {
+            weights_f[static_cast<std::size_t>(weight_row) * cols + col] =
+                x_f[static_cast<std::size_t>(sample) * cols + col] * 0.6f + 0.01f;
+        }
+    }
+    for (int token = 32; token < 64; ++token) {
+        const int weight_row = vocab_row_map[static_cast<std::size_t>(token)];
+        std::fill_n(gap_weights_f.begin() + static_cast<std::size_t>(weight_row) * cols, cols,
+                    0.0f);
+    }
+
+    DeviceArray<uint16_t> weights_dev(to_bf16(weights_f));
+    DeviceArray<uint16_t> gap_weights_dev(to_bf16(gap_weights_f));
+    DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+    const weights::Dense weights_desc{weights_dev.get(), nullptr, nullptr, nullptr, rows, cols, 0,
+                                      weights::DenseFormat::bf16};
+    const weights::Dense gap_weights_desc{gap_weights_dev.get(), nullptr, nullptr, nullptr, rows,
+                                          cols, 0, weights::DenseFormat::bf16};
+    DeviceArray<int32_t> vocab_row_map_dev(vocab_row_map);
+    weights::Dense hot_weights = weights_desc;
+    hot_weights.row_map = vocab_row_map_dev.get();
+
+    cuda::DeviceBuffer compact_q4(q4_lm_head_bytes(prefix_vocab, cols));
+    cuda::DeviceBuffer gap_source_q4(q4_lm_head_bytes(prefix_vocab, cols));
+    cuda::DeviceBuffer q4_with_gap(q4_lm_head_bytes(prefix_vocab + gap_rows, cols));
+    dflash2::kernels::repack_to_q4_tiles(weights_desc, prefix_vocab, compact_q4.data(),
+                                         ctx.stream.get(), vocab_row_map_dev.get());
+    dflash2::kernels::repack_to_q4_tiles(gap_weights_desc, prefix_vocab, gap_source_q4.data(),
+                                         ctx.stream.get(), vocab_row_map_dev.get());
+    const std::size_t tile_bytes = q4_lm_head_bytes(16, cols);
+    const std::size_t compact_prefix_bytes =
+        static_cast<std::size_t>(skip_at_tile) * tile_bytes;
+    const std::size_t compact_tiles = static_cast<std::size_t>(q4_topk_blocks(prefix_vocab));
+    const std::size_t compact_suffix_tiles = compact_tiles - skip_at_tile;
+    const std::size_t compact_suffix_bytes = compact_suffix_tiles * tile_bytes;
+    const std::size_t gap_bytes = static_cast<std::size_t>(skip_delta_tiles) * tile_bytes;
+    CUDA_CHECK(cudaMemsetAsync(q4_with_gap.data(), 0, q4_with_gap.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(q4_with_gap.data(), compact_q4.data(), compact_prefix_bytes,
+                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+    auto* gap_suffix = static_cast<std::byte*>(q4_with_gap.data()) +
+                       static_cast<std::size_t>(skip_at_tile + skip_delta_tiles) * tile_bytes;
+    const auto* compact_suffix = static_cast<const std::byte*>(compact_q4.data()) +
+                                static_cast<std::size_t>(skip_at_tile) * tile_bytes;
+    CUDA_CHECK(cudaMemcpyAsync(gap_suffix, compact_suffix, compact_suffix_bytes,
+                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+    if (gap_bytes > 0) {
+        auto* gap_tile = static_cast<std::byte*>(q4_with_gap.data()) +
+                         static_cast<std::size_t>(skip_at_tile) * tile_bytes;
+        const auto* gap_source = static_cast<const std::byte*>(gap_source_q4.data()) +
+                                 static_cast<std::size_t>(skip_at_tile) * tile_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(gap_tile, gap_source, gap_bytes, cudaMemcpyDeviceToDevice,
+                                   ctx.stream.get()));
+    }
+
+    const int q4_chunks = q4_topk_blocks(prefix_vocab);
+    const int total_chunks = q4_chunks + q4_hot_tail_blocks(total_vocab - prefix_vocab);
+    const int q8_blocks = cols / 32;
+    DeviceArray<int32_t> compact_q8(m * q8_blocks * 8),
+        compact_ids(m * total_chunks * top_k), compact_result_ids(m * top_k),
+        gap_q8(m * q8_blocks * 8), gap_ids(m * total_chunks * top_k),
+        gap_result_ids(m * top_k);
+    DeviceArray<float> compact_scales(m * q8_blocks), compact_values(m * total_chunks * top_k),
+        compact_result_values(m * top_k), gap_scales(m * q8_blocks),
+        gap_values(m * total_chunks * top_k), gap_result_values(m * top_k);
+
+    dflash2::kernels::q4_lm_head_topk(
+        bf16_c(x_dev), m, cols, compact_q4.data(), prefix_vocab, hot_weights, total_vocab, top_k,
+        compact_q8.get(), compact_scales.get(), compact_values.get(), compact_ids.get(),
+        ctx.stream.get());
+    dflash2::kernels::topk_merge(compact_values.get(), compact_ids.get(), m, total_chunks, top_k,
+                                 1.0f, 0.0f, compact_result_ids.get(),
+                                 compact_result_values.get(), ctx.stream.get(), hot_weights.row_map);
+
+    dflash2::kernels::q4_lm_head_topk(
+        bf16_c(x_dev), m, cols, q4_with_gap.data(), prefix_vocab, hot_weights, total_vocab, top_k,
+        gap_q8.get(), gap_scales.get(), gap_values.get(), gap_ids.get(), ctx.stream.get(),
+        skip_at_tile, skip_delta_tiles);
+    dflash2::kernels::topk_merge(gap_values.get(), gap_ids.get(), m, total_chunks, top_k, 1.0f,
+                                 0.0f, gap_result_ids.get(), gap_result_values.get(), ctx.stream.get(),
+                                 hot_weights.row_map);
+    DeviceArray<float> reference_logits(static_cast<std::size_t>(m) * rows);
+    seppia::kernels::dense::gemv(bf16_c(x_dev), m, cols, weights_desc,
+                                 reference_logits.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+
+    SEPPIA_TEST_CHECK(gap_result_ids.download() == compact_result_ids.download());
+    const auto compact_result = compact_result_values.download();
+    const auto gap_result = gap_result_values.download();
+    const auto got_ids = gap_result_ids.download();
+    const auto got_values = gap_result_values.download();
+    const auto logits = reference_logits.download();
+    for (std::size_t i = 0; i < compact_result.size(); ++i) {
+        SEPPIA_TEST_NEAR(gap_result[i], compact_result[i], 1e-4);
+    }
+    for (int sample = 0; sample < m; ++sample) {
+        std::vector<std::pair<float, int32_t>> candidates;
+        candidates.reserve(total_vocab);
+        for (int token = 0; token < total_vocab; ++token) {
+            const int row = vocab_row_map[static_cast<std::size_t>(token)];
+            candidates.emplace_back(logits[static_cast<std::size_t>(sample) * rows + row], token);
+        }
+        std::partial_sort(candidates.begin(), candidates.begin() + top_k, candidates.end(),
+                          [](const auto& lhs, const auto& rhs) {
+                              return lhs.first != rhs.first ? lhs.first > rhs.first
+                                                            : lhs.second < rhs.second;
+                          });
+        const std::size_t result_offset = static_cast<std::size_t>(sample) * top_k;
+        SEPPIA_TEST_EQ(got_ids[result_offset],
+                       vocab_row_map[static_cast<std::size_t>(candidates[0].second)]);
+        const float expected = candidates[0].first;
+        const float tolerance = std::max(0.05f, 0.01f * std::fabs(expected));
+        SEPPIA_TEST_CHECK(std::fabs(got_values[result_offset] - expected) <= tolerance);
+    }
+}
+
 void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     constexpr int k_h = 128, k_i = 256, k_nh = 2, k_nkvh = 1, k_hd = 64, k_v = 106496, k_rank = 128;
     constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
@@ -1836,6 +1975,7 @@ int main() {
         test_q4_lm_head_topk_batched(ctx);
         test_int4_gemv_swiglu(ctx);
         test_universal_q4_lm_head_topk(ctx);
+        test_q4_lm_head_topk_gap_remap(ctx);
         test_compact_q4_vram_reserve_and_tiers(ctx);
         test_boot_graph_warm_budget_and_clean_state(ctx);
         test_selector_tree_meta_evict_and_rope_offset(ctx);
