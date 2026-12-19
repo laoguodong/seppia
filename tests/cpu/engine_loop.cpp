@@ -838,22 +838,28 @@ void test_drafter_checkpoint_lifecycle() {
     for (int i = 0; i < static_cast<int>(prompt_b.size()); ++i) {
         prompt_b[static_cast<std::size_t>(i)] = 500 + i;
     }
+    const auto checkpoint_prompt = [](std::vector<int32_t>& ids) {
+        return Prompt{.ids = ids, .checkpoint_splits = {64, 0, 0, 0},
+                      .checkpoint_split_count = 1};
+    };
 
     const GenerateStats first = loop.generate(
-        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        checkpoint_prompt(prompt_a), 0, Sampling{}, {},
+        [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_EQ(first.finish, FinishReason::length);
     SEPPIA_TEST_EQ(drafter.checkpoint_save_calls, 1);
     SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
 
     const int resets_before_request_b = drafter.reset_calls;
-    (void)loop.generate(Prompt{.ids = prompt_b}, 0, Sampling{}, {},
+    (void)loop.generate(checkpoint_prompt(prompt_b), 0, Sampling{}, {},
                         [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_CHECK(drafter.reset_calls > resets_before_request_b);
     SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
 
     const int restores_before_hit = drafter.checkpoint_restore_calls;
     const GenerateStats reused = loop.generate(
-        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        checkpoint_prompt(prompt_a), 0, Sampling{}, {},
+        [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_EQ(reused.reuse, ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(reused.reused_tokens, 64);
     SEPPIA_TEST_EQ(drafter.checkpoint_restore_calls, restores_before_hit + 1);
@@ -862,7 +868,8 @@ void test_drafter_checkpoint_lifecycle() {
 
     drafter.fail_next_checkpoint_restore = true;
     const GenerateStats replayed = loop.generate(
-        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        checkpoint_prompt(prompt_a), 0, Sampling{}, {},
+        [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_EQ(replayed.reuse, ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(replayed.reused_tokens, 64);
     SEPPIA_TEST_EQ(drafter.checkpoint_restore_successes, 1);
