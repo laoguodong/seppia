@@ -1161,6 +1161,12 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     return res;
 }
 
+void KvPool::discard_sealed_checkpoint(int32_t checkpoint_slot) {
+    std::lock_guard lock(mu_);
+    if (!kv::is_sealed(cfg_.kv_format)) return;
+    release_seal_checkpoint_locked(checkpoint_slot);
+}
+
 void KvPool::release_slot_locked(int32_t slot_id) {
     check_slot_active_locked(slot_id, "release_slot");
     ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
