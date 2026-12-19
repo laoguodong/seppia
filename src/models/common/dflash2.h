@@ -456,7 +456,8 @@ void prewarm_topk_attributes();
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
                      const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
-                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
+                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream,
+                     int skip_at_tile = 0, int skip_delta_tiles = 0);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
@@ -667,6 +668,8 @@ class DFlash2 final : public draft::Drafter {
         int prefix_strips = 0;
         int map_strips = 0;
         int32_t* strip_map_dev = nullptr;
+        int q4_skip_at_tile = 0;
+        int q4_skip_delta_tiles = 0;
         int q4_required_vocab = 0;
     };
 
