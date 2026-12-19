@@ -629,6 +629,34 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
 
     const std::array<int32_t, 4> prompt_toks = {12, 34, 56, 78};
     struct ProposeOut { std::vector<int32_t> toks; int32_t cnt = 0; seppia::kernels::TreeSpec tree{}; };
+    auto propose_current = [&](DFlash2& df) {
+        const draft::Proposal p = df.propose(99, static_cast<int>(prompt_toks.size()), 0.0f, 42ULL,
+                                            ctx.stream.get());
+        ctx.sync();
+        ProposeOut out{};
+        out.toks.resize(static_cast<std::size_t>(p.max_tokens));
+        CUDA_CHECK(cudaMemcpy(out.toks.data(), p.tokens_dev,
+                              out.toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&out.cnt, p.count_dev, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        out.toks.resize(static_cast<std::size_t>(std::max(0, out.cnt)));
+        return out;
+    };
+    auto propose_slot = [&](DFlash2& df, int slot_id) {
+        draft::ProposeSlot request{};
+        request.slot_id = slot_id;
+        request.anchor_token_id = 99;
+        request.token_pos = static_cast<int>(prompt_toks.size());
+        request.max_draft_tokens = 4;
+        std::vector<int32_t> tokens(4);
+        std::vector<float> confidences(4);
+        std::array<int32_t, 1> counts{};
+        df.propose_slots(draft::Source::neural,
+                         std::span<const draft::ProposeSlot>(&request, 1), tokens, confidences,
+                         counts, static_cast<int>(tokens.size()), ctx.stream.get());
+        ctx.sync();
+        tokens.resize(static_cast<std::size_t>(std::max(0, counts[0])));
+        return tokens;
+    };
     auto run_propose = [&](DFlash2& df, bool tree_mode) {
         df.reset(ctx.stream.get());
         df.set_tree_mode(tree_mode, 0.0f, 0.95f, 4);
@@ -661,6 +689,67 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         SEPPIA_TEST_EQ(hdf.codebook_bytes(), vdf.codebook_bytes());
         SEPPIA_TEST_EQ(vdf.heap_bytes() - hdf.heap_bytes(), hdf.codebook_bytes());
         SEPPIA_TEST_EQ(hdf.fingerprint_hash(), vdf.fingerprint_hash());
+        if (fmt == weights::DenseFormat::bf16) {
+            const std::array<int32_t, 4> second_prompt{87, 65, 43, 21};
+            DeviceArray<uint16_t> second_taps(to_bf16(randn_bf16(rng, 4 * k_h, 0.2)));
+            vdf.init_slots(2, 0, ctx.stream.get());
+            vdf.init_slot_checkpoints(2);
+
+            vdf.reset_slot(0, ctx.stream.get());
+            vdf.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
+            vdf.save_slot_checkpoint(0, 0, static_cast<int>(prompt_toks.size()), ctx.stream.get());
+            ctx.sync();
+            const ProposeOut first_saved = propose_current(vdf);
+
+            vdf.reset_slot(0, ctx.stream.get());
+            vdf.note_prompt(second_prompt, second_taps.get(), 0, ctx.stream.get());
+            vdf.save_slot_checkpoint(1, 0, static_cast<int>(second_prompt.size()), ctx.stream.get());
+            ctx.sync();
+            const ProposeOut second_saved = propose_current(vdf);
+
+            vdf.reset_slot(0, ctx.stream.get());
+            SEPPIA_TEST_CHECK(vdf.restore_slot_checkpoint(0, 0,
+                                                         static_cast<int>(prompt_toks.size()),
+                                                         ctx.stream.get()));
+            ctx.sync();
+            const ProposeOut first_restored = propose_current(vdf);
+            SEPPIA_TEST_CHECK(first_restored.cnt == first_saved.cnt &&
+                              first_restored.toks == first_saved.toks);
+
+            vdf.reset_slot(0, ctx.stream.get());
+            SEPPIA_TEST_CHECK(vdf.restore_slot_checkpoint(1, 0,
+                                                         static_cast<int>(second_prompt.size()),
+                                                         ctx.stream.get()));
+            ctx.sync();
+            const ProposeOut second_restored = propose_current(vdf);
+            SEPPIA_TEST_CHECK(second_restored.cnt == second_saved.cnt &&
+                              second_restored.toks == second_saved.toks);
+
+            vdf.reset_slot(1, ctx.stream.get());
+            vdf.observe_slot(1, 0, prompt_toks, taps_d.get(), ctx.stream.get());
+            vdf.save_slot_checkpoint(0, 1, static_cast<int>(prompt_toks.size()), ctx.stream.get());
+            ctx.sync();
+            const std::vector<int32_t> reused_slot_saved = propose_slot(vdf, 1);
+
+            vdf.reset_slot(1, ctx.stream.get());
+            vdf.observe_slot(1, 0, second_prompt, second_taps.get(), ctx.stream.get());
+            vdf.save_slot_checkpoint(1, 1, static_cast<int>(second_prompt.size()),
+                                     ctx.stream.get());
+            ctx.sync();
+            const std::vector<int32_t> reused_slot_second = propose_slot(vdf, 1);
+
+            vdf.reset_slot(1, ctx.stream.get());
+            SEPPIA_TEST_CHECK(vdf.restore_slot_checkpoint(0, 1,
+                                                         static_cast<int>(prompt_toks.size()),
+                                                         ctx.stream.get()));
+            SEPPIA_TEST_CHECK(propose_slot(vdf, 1) == reused_slot_saved);
+
+            vdf.reset_slot(1, ctx.stream.get());
+            SEPPIA_TEST_CHECK(vdf.restore_slot_checkpoint(1, 1,
+                                                         static_cast<int>(second_prompt.size()),
+                                                         ctx.stream.get()));
+            SEPPIA_TEST_CHECK(propose_slot(vdf, 1) == reused_slot_second);
+        }
         for (bool tree : {false, true}) {
             const auto v = run_propose(vdf, tree), h = run_propose(hdf, tree);
             SEPPIA_TEST_CHECK(h.cnt == v.cnt && h.toks == v.toks);
