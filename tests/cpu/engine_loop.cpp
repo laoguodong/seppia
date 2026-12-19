@@ -393,6 +393,7 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     }
     void init_slot_checkpoints(int count) override {
         ++init_slot_checkpoints_calls;
+        last_checkpoint_count = count;
         slot_checkpoints_.assign(static_cast<std::size_t>(std::max(0, count)), {});
     }
     void save_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream) override {
@@ -474,6 +475,7 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     std::function<void(draft::Source)> on_propose;
     int init_slots_calls = 0;
     int init_slot_checkpoints_calls = 0;
+    int last_checkpoint_count = 0;
     int last_neural_slots = 0;
     int last_suffix_slots = 0;
     int checkpoint_save_calls = 0;
@@ -636,8 +638,8 @@ void test_runtime_pool_checkpoint_memory_accounting() {
     expected_input.use_multi_slot_spec = opts.use_multi_slot_spec;
     const plan::PoolPlanResult expected = plan::pool(expected_input);
     SEPPIA_TEST_EQ(actual.pool.checkpoint_slots, expected.pool.checkpoint_slots);
-    SEPPIA_TEST_EQ(sealed_drafter.init_slot_checkpoints_calls,
-                   actual.pool.checkpoint_slots);
+    SEPPIA_TEST_EQ(sealed_drafter.init_slot_checkpoints_calls, 1);
+    SEPPIA_TEST_EQ(sealed_drafter.last_checkpoint_count, actual.pool.checkpoint_slots);
 
     FakeBatchRuntime disabled_runtime(spec);
     disabled_runtime.bind_drafter(&sealed_drafter);
