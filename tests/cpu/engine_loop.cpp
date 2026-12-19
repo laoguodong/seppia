@@ -859,11 +859,11 @@ void test_drafter_checkpoint_lifecycle() {
                           drafter.init_slot_checkpoints(2);
                       }});
 
-    std::vector<int32_t> prompt_a(64);
+    std::vector<int32_t> prompt_a(65);
     for (int i = 0; i < static_cast<int>(prompt_a.size()); ++i) {
         prompt_a[static_cast<std::size_t>(i)] = 100 + i;
     }
-    std::vector<int32_t> prompt_b(64);
+    std::vector<int32_t> prompt_b(65);
     for (int i = 0; i < static_cast<int>(prompt_b.size()); ++i) {
         prompt_b[static_cast<std::size_t>(i)] = 500 + i;
     }
