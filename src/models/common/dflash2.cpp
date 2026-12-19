@@ -87,6 +87,8 @@ struct DraftView {
     const __nv_bfloat16* embed_stage_dev = nullptr;
     const void* compact_q4_dev = nullptr;
     int compact_q4_prefix_vocab = 0;
+    int compact_q4_skip_at_tile = 0;
+    int compact_q4_skip_delta_tiles = 0;
     bool tree_mode = false;
 };
 
@@ -573,7 +575,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 kernels::q4_lm_head_topk(pred_hidden.data, num_pred, hidden, v.compact_q4_dev,
                                          v.compact_q4_prefix_vocab, hw, v.valid_vocab, top_k,
                                          q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
-                                         c.stream);
+                                         c.stream, v.compact_q4_skip_at_tile,
+                                         v.compact_q4_skip_delta_tiles);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
@@ -1959,6 +1962,8 @@ void DFlash2::init_shortlist(Stream stream) {
     struct TierPlan {
         int hot_offset = 0;
         int hot_init_base = 0;
+        int q4_skip_at_tile = 0;
+        int q4_skip_delta_tiles = 0;
         int q4_required_vocab = 0;
         std::array<VocabSpan, 6> spans{};
         int span_count = 0;
@@ -1993,17 +1998,28 @@ void DFlash2::init_shortlist(Stream stream) {
         const int t4_off = t3_off + tech_en_len;
         const int t5_off = t4_off + cjk_rare_len;
 
-        plans[0] = TierPlan{t0_off, Qwen4SegSpec::k_en_core_end, t0_off, {s_en0, s_tail}, 2};
+        plans[0] = TierPlan{t0_off, Qwen4SegSpec::k_en_core_end, 0, 0, t0_off,
+                            {s_en0, s_tail}, 2};
         plans[1] = TierPlan{
-            t1_off, Qwen4SegSpec::k_cjk_core_end, t1_off, {s_en0, s_tail, s_cjk1}, 3};
-        plans[2] = TierPlan{t2_off, Qwen4SegSpec::k_en_end, t3_off, {s_en0, s_tail, s_en2}, 3};
+            t1_off, Qwen4SegSpec::k_cjk_core_end, 0, 0, t1_off,
+            {s_en0, s_tail, s_cjk1}, 3};
+        plans[2] = TierPlan{t2_off,
+                            Qwen4SegSpec::k_en_end,
+                            t0_off >> 4,
+                            cjk_core_len >> 4,
+                            t3_off,
+                            {s_en0, s_tail, s_en2},
+                            3};
         plans[3] = TierPlan{
-            t3_off, Qwen4SegSpec::k_en_end, t3_off, {s_en0, s_tail, s_cjk1, s_en2}, 4};
+            t3_off, Qwen4SegSpec::k_en_end, 0, 0, t3_off,
+            {s_en0, s_tail, s_cjk1, s_en2}, 4};
         plans[4] = TierPlan{
-            t4_off, Qwen4SegSpec::k_cjk_core_end, t4_off,
+            t4_off, Qwen4SegSpec::k_cjk_core_end, 0, 0, t4_off,
             {s_en0, s_tail, s_cjk1, s_en2, s_tech3}, 5};
         plans[5] = TierPlan{t5_off,
                             Qwen4SegSpec::k_cjk_full_end,
+                            0,
+                            0,
                             t5_off,
                             {s_en0, s_tail, s_cjk1, s_en2, s_tech3, s_cjk4},
                             6};
@@ -2014,6 +2030,7 @@ void DFlash2::init_shortlist(Stream stream) {
             const TierPlan& pl = plans[tu];
             const int tv = pl.hot_offset + k_shortlist_hot_slots;
             tiers_[tu] = ShortlistTier{tv, pl.hot_offset, nullptr, 0, 0, 0, nullptr,
+                                       pl.q4_skip_at_tile, pl.q4_skip_delta_tiles,
                                        pl.q4_required_vocab};
             hot_init_base_[tu] = pl.hot_init_base;
             map_elems += static_cast<std::size_t>(tv);
@@ -2034,8 +2051,9 @@ void DFlash2::init_shortlist(Stream stream) {
             const auto tu = static_cast<std::size_t>(t);
             const int tv = plan.vocabs[tu];
             const int hot_off = tv - k_shortlist_hot_slots;
-            tiers_[tu] = ShortlistTier{tv, hot_off, nullptr, 0, 0, 0, nullptr, hot_off};
-            plans[tu] = TierPlan{hot_off, hot_off, hot_off, {VocabSpan{0, hot_off}}, 1};
+            tiers_[tu] = ShortlistTier{tv, hot_off, nullptr, 0, 0, 0, nullptr, 0, 0, hot_off};
+            plans[tu] = TierPlan{hot_off, hot_off, 0, 0, hot_off,
+                                 {VocabSpan{0, hot_off}}, 1};
             hot_init_base_[tu] = hot_off;
             map_elems += static_cast<std::size_t>(tv);
         }
@@ -2097,6 +2115,7 @@ void DFlash2::init_shortlist(Stream stream) {
         const int32_t* chosen_row_map = nullptr;
         for (int t = max_q4_tier; t >= 0; --t) {
             const ShortlistTier& qst = tiers_[static_cast<std::size_t>(t)];
+            if (use_qwen4_segments && qst.q4_skip_delta_tiles > 0) continue;
             const int cand_vocab = qst.hot_offset;
             const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
             if (should_build_compact_q4(free_bytes, vram_reserve_bytes_, cand_bytes)) {
@@ -2361,6 +2380,8 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
         dv.compact_q4_dev = compact_q4_buf_.data();
         dv.compact_q4_prefix_vocab = st.hot_offset;
     }
+    dv.compact_q4_skip_at_tile = st.q4_skip_at_tile;
+    dv.compact_q4_skip_delta_tiles = st.q4_skip_delta_tiles;
     run_draft_graph(dv, c);
     if (!c.is_measuring()) {
         SEPPIA_CHECK(c.total_bytes() <= scratch_bytes_,

@@ -1973,7 +1973,7 @@ q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, in
                           int m, int top_k, const int32_t* __restrict__ q8_qs,
                           const float* __restrict__ q8_d, float* __restrict__ stage_vals,
                           int32_t* __restrict__ stage_ids, int q4_blocks, int total_chunks,
-                          uint32_t zero_opaque) {
+                          int skip_at_tile, int skip_delta_tiles, uint32_t zero_opaque) {
     constexpr int k_groups = 2;
     constexpr int k_warps_per_grp = 4;
     constexpr int k_threads = k_groups * k_warps_per_grp * 32;
@@ -2030,9 +2030,12 @@ q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, in
         }
 
         if (tile_valid) {
+            const int phys_tile = (skip_at_tile > 0 && tile_idx >= skip_at_tile)
+                                      ? (tile_idx + skip_delta_tiles)
+                                      : tile_idx;
             const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
             const uint8_t* row_base = reinterpret_cast<const uint8_t*>(q4_tiles) +
-                                      static_cast<std::size_t>(tile_idx) *
+                                      static_cast<std::size_t>(phys_tile) *
                                           static_cast<std::size_t>(nblocks) * k_q4_tile_bytes;
             const auto* pairs = reinterpret_cast<const Q4BlockTile2K*>(row_base);
 #pragma unroll 1
@@ -4986,12 +4989,14 @@ int pick_q4_wave_blocks(int prefix_vocab, int q4_blocks, int warps) noexcept {
 template <int MB>
 void launch_q4_topk_ksplit(const Q4BlockTile* q4_tiles, int k, int prefix_vocab, int m, int top_k,
                            const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
-                           int32_t* stage_ids, int q4_blocks, int total_chunks, Stream stream) {
+                           int32_t* stage_ids, int q4_blocks, int total_chunks, int skip_at_tile,
+                           int skip_delta_tiles, Stream stream) {
     const int active_blocks = pick_q4_wave_blocks(prefix_vocab, q4_blocks, 2);
     CUDA_CHECK(pdl_launch(q4_topk_mma_ksplit_kernel<MB>,
                           dim3(static_cast<unsigned>(active_blocks)), dim3(256), 0, stream,
                           pdl_device_enabled(), q4_tiles, k, prefix_vocab, m, top_k, q8_qs_ws,
-                          q8_d_ws, stage_vals, stage_ids, q4_blocks, total_chunks, 0u));
+                          q8_d_ws, stage_vals, stage_ids, q4_blocks, total_chunks, skip_at_tile,
+                          skip_delta_tiles, 0u));
 }
 
 template <int MM>
@@ -5027,14 +5032,16 @@ void prewarm_topk_attributes() {
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
                      const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
-                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream) {
+                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream,
+                     int skip_at_tile, int skip_delta_tiles) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && q4_tiles != nullptr && hot_w.data != nullptr &&
                      q8_qs_ws != nullptr && q8_d_ws != nullptr && stage_vals != nullptr &&
                      stage_ids != nullptr,
                  "dflash2::q4_lm_head_topk: null pointer");
     SEPPIA_CHECK(supports_q4_lm_head_topk(hot_w, m, top_k) && k == hot_w.cols &&
-                     prefix_vocab > 0 && prefix_vocab <= total_vocab && total_vocab <= hot_w.rows,
+                     prefix_vocab > 0 && prefix_vocab <= total_vocab && total_vocab <= hot_w.rows &&
+                     skip_at_tile >= 0 && skip_delta_tiles >= 0,
                  "dflash2::q4_lm_head_topk: invalid shape");
     const int nblocks = k >> 5;
     const bool pdl = pdl_device_enabled();
@@ -5054,16 +5061,20 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
                               pdl, x_p, chunk, k, nblocks, qs_p, d_p, 0u));
         if (chunk <= 8) {
             launch_q4_topk_ksplit<1>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else if (chunk <= 16) {
             launch_q4_topk_ksplit<2>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else if (chunk <= 24) {
             launch_q4_topk_ksplit<3>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         } else {
             launch_q4_topk_ksplit<4>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
-                                     q4_blocks, total_chunks, stream);
+                                     q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
+                                     stream);
         }
         launch_q4_hot_tail(x_p, chunk, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks,
                            hot_blocks, total_chunks, sv_p, si_p, stream);
