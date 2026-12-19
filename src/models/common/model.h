@@ -49,7 +49,6 @@ inline constexpr auto k_arch_family_names = std::array<std::pair<std::string_vie
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
     {"nemochonk", ArchFamily::nemochonk},
-});
 }};
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
