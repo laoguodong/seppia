@@ -244,6 +244,32 @@ void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
     if (cow.is_ok && cow.is_copied) sync_slot_pages(ar.slot_id);
 }
 
+void Loop::restore_checkpoint(int32_t slot_id, const KvMatchResult& match) {
+    runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                       models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+    if (!match.checkpoint_tail_pages.empty()) {
+        const std::vector<int32_t> pages = kv_pool_.slot_pages(slot_id);
+        runtime_.copy_kv_pages(
+            std::span<const int32_t>(pages.data() + match.page_ids.size(),
+                                     match.checkpoint_tail_pages.size()),
+            match.checkpoint_tail_pages);
+    }
+}
+
+bool Loop::restore_drafter_prefix(int32_t slot_id, int32_t checkpoint_slot,
+                                  std::span<const int32_t> prefix) {
+    if (drafter_ == nullptr) return false;
+    runtime_.sync_pending_draft_prompt();
+    const Stream stream = runtime_.stream();
+    drafter_->reset_slot(slot_id, stream);
+    if (prefix.empty()) return false;
+
+    const bool restored = checkpoint_slot >= 0 &&
+        drafter_->restore_slot_checkpoint(checkpoint_slot, slot_id, static_cast<int>(prefix.size()),
+                                          stream);
+    return restored;
+}
+
 models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept {
     const Sampling& s = ar.req->sampling;
     models::SlotSampling out{};
@@ -509,7 +535,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
-    if (tier_hit) {
+    bool draft_prefix_restored = false;
+    try {
+        if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
         const bool ok = ops_.restore_pages(
             tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
@@ -538,23 +566,27 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             reuse = ReuseMode::none;
             runtime_.reset_slot(slot_id);
         }
-    } else if (match.checkpoint_slot >= 0) {
-        runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
-                           models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
-        if (!match.checkpoint_tail_pages.empty()) {
-            const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
-            runtime_.copy_kv_pages(
-                std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
-                                         match.checkpoint_tail_pages.size()),
-                match.checkpoint_tail_pages);
+        } else if (match.checkpoint_slot >= 0) {
+            restore_checkpoint(slot_id, match);
+        } else if (start_pos == 0) {
+            runtime_.reset_slot(slot_id);
         }
-    } else if (start_pos == 0) {
-        runtime_.reset_slot(slot_id);
+
+        sync_slot_pages(slot_id);
+        draft_prefix_restored = restore_drafter_prefix(
+            slot_id, tier_hit ? -1 : match.checkpoint_slot,
+            std::span<const int32_t>(full_tokens).first(static_cast<std::size_t>(start_pos)));
+    } catch (...) {
+        kv_pool_.release_slot(slot_id);
+        reset_slot_and_drafter(slot_id);
+        {
+            std::lock_guard lock(req->done_mu);
+            req->error = std::current_exception();
+            req->done = true;
+        }
+        req->done_cv.notify_all();
+        return true;
     }
-
-    sync_slot_pages(slot_id);
-    if (drafter_ != nullptr) drafter_->reset_slot(slot_id, runtime_.stream());
-
     const std::vector<int32_t> pen_hist =
         plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
     runtime_.set_slot_modifiers(slot_id, req->sampling, pen_hist);
@@ -567,6 +599,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     ar->prefill_pos = start_pos;
     ar->seq_tokens = start_pos;
     ar->kv_synced_tokens = start_pos;
+    ar->neural_synced_pos = draft_prefix_restored ? start_pos : (start_pos == 0 ? 0 : -1);
+    ar->has_complete_draft_prefix = start_pos == 0 || draft_prefix_restored;
     ar->is_prefilling = true;
 
     if (!req->billing_frozen) {
@@ -676,10 +710,15 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
 
     if (drafter_ != nullptr && split.chunk > 0) {
         const draft::SlotCaps dcaps = drafter_->slot_caps();
+        if (active_req.has_complete_draft_prefix &&
+            active_req.neural_synced_pos != active_req.prefill_pos) {
+            active_req.has_complete_draft_prefix = false;
+        }
         if (active_req.slot_id < dcaps.max_suffix_slots) {
             active_req.suffix_synced_pos = split.next_pos;
         }
-        if (active_req.slot_id < dcaps.max_neural_slots) {
+        if (active_req.has_complete_draft_prefix &&
+            active_req.slot_id < dcaps.max_neural_slots) {
             active_req.neural_synced_pos = split.next_pos;
         }
     }
@@ -730,10 +769,33 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
         }
         if (ck.checkpoint_slot >= 0) {
-            runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
-                               models::SlotRef{active_req.slot_id, models::SlotKind::active});
-            if (!ck.tail_dst_pages.empty()) {
-                runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+            const bool sealed = kv::is_sealed(runtime_.kv_format());
+            if (!sealed || ck.is_newly_attached) {
+                try {
+                    if (sealed) {
+                        runtime_.copy_slot(
+                            models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                            models::SlotRef{active_req.slot_id, models::SlotKind::active});
+                        if (!ck.tail_dst_pages.empty()) {
+                            runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+                        }
+                    } else {
+                        runtime_.copy_slot(
+                            models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                            models::SlotRef{active_req.slot_id, models::SlotKind::active});
+                    }
+                    if (drafter_ != nullptr && drafter_->slot_caps().neural_checkpoint_bytes > 0) {
+                        const bool draft_synced = active_req.has_complete_draft_prefix &&
+                            active_req.neural_synced_pos == split.split_to_save;
+                        if (draft_synced) runtime_.sync_pending_draft_prompt();
+                        drafter_->save_slot_checkpoint(
+                            ck.checkpoint_slot, active_req.slot_id,
+                            draft_synced ? split.split_to_save : 0, runtime_.stream());
+                    }
+                } catch (...) {
+                    if (sealed) kv_pool_.discard_sealed_checkpoint(ck.checkpoint_slot);
+                    throw;
+                }
             }
             active_req.highest_saved_split =
                 std::max(active_req.highest_saved_split, split.split_to_save);
@@ -783,7 +845,12 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         return;
     }
 
+    const bool drafter_prefix_ready =
+        drafter_ != nullptr &&
+        (drafter_->slot_caps().neural_checkpoint_bytes == 0 ||
+         active_req.has_complete_draft_prefix);
     if (allow_solo_spec && active_.size() == 1 && active_req.slot_id == 0 && drafter_ != nullptr &&
+        drafter_prefix_ready &&
         !active_req.req->sampling.logprobs &&
         (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
@@ -1148,7 +1215,10 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
         idle_slot0_.image_digests = ar->req->image_digests;
         idle_slot0_.drafter_synced =
-            (drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens);
+            drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens &&
+            (drafter_->slot_caps().neural_checkpoint_bytes == 0 ||
+             ar->has_complete_draft_prefix);
+        idle_slot0_.has_complete_draft_prefix = ar->has_complete_draft_prefix;
     } else {
         invalidate_pending_batch_draft_slot(ar->slot_id);
         kv_pool_.release_slot(ar->slot_id);

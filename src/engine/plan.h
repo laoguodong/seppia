@@ -50,6 +50,7 @@ struct RuntimePoolOptions {
     std::size_t host_ram_available_bytes = 0;
     bool kv_grow = true;
     bool use_multi_slot_spec = true;
+    bool cache_is_enabled = true;
 };
 static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
 

@@ -149,6 +149,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     const int start_pos_tokens = static_cast<int>(cached_tokens);
     const int page_tokens = kv_pool_.config().page_tokens;
     const bool drafter_synced = idle_slot0_.drafter_synced;
+    const bool has_complete_draft_prefix = idle_slot0_.has_complete_draft_prefix;
     idle_slot0_ = {};
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
@@ -173,6 +174,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     active_req->kv_synced_tokens = start_pos_tokens;
     active_req->highest_saved_split = (start_pos_tokens / page_tokens) * page_tokens;
     active_req->neural_synced_pos = drafter_synced ? start_pos_tokens : -1;
+    active_req->has_complete_draft_prefix = drafter_synced && has_complete_draft_prefix;
     active_req->suffix_synced_pos = start_pos_tokens;
     active_req->is_prefilling = true;
 
@@ -1051,29 +1053,15 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         if (new_slot_id != old_slot_id) invalidate_pending_batch_draft_slot(new_slot_id);
         const int start_pos_tokens = use_l1_match ? match.reused_tokens : 0;
         if (use_l1_match && match.checkpoint_slot >= 0) {
-            runtime_.copy_slot(models::SlotRef{new_slot_id, models::SlotKind::active},
-                               models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
-            if (!match.checkpoint_tail_pages.empty()) {
-                const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(new_slot_id);
-                runtime_.copy_kv_pages(
-                    std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
-                                             match.checkpoint_tail_pages.size()),
-                    match.checkpoint_tail_pages);
-            }
+            restore_checkpoint(new_slot_id, match);
         } else if (start_pos_tokens == 0) {
             runtime_.reset_slot(new_slot_id);
         }
         sync_slot_pages(new_slot_id);
-        if (drafter_ != nullptr) {
-            drafter_->reset_slot(new_slot_id, runtime_.stream());
-            if (start_pos_tokens > 0) {
-                drafter_->observe_slot(
-                    new_slot_id, 0,
-                    std::span<const int32_t>(target->all_tokens.data(),
-                                             static_cast<std::size_t>(start_pos_tokens)),
-                    nullptr, runtime_.stream());
-            }
-        }
+        const bool draft_prefix_restored = restore_drafter_prefix(
+            new_slot_id, use_l1_match ? match.checkpoint_slot : -1,
+            std::span<const int32_t>(target->all_tokens).first(
+                static_cast<std::size_t>(start_pos_tokens)));
         const std::vector<int32_t> penalty_history =
             plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
@@ -1083,7 +1071,9 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         target->prefill_pos = start_pos_tokens;
         target->seq_tokens = start_pos_tokens;
         target->kv_synced_tokens = start_pos_tokens;
-        target->neural_synced_pos = -1;
+        target->neural_synced_pos =
+            draft_prefix_restored ? start_pos_tokens : (start_pos_tokens == 0 ? 0 : -1);
+        target->has_complete_draft_prefix = start_pos_tokens == 0 || draft_prefix_restored;
         target->suffix_synced_pos = start_pos_tokens;
         target->is_prefilling = true;
         target->first_logits_dev = nullptr;

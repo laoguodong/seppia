@@ -35,7 +35,7 @@ namespace seppia::dflash2 {
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
 inline constexpr int k_max_batch_draft_rows = 64;
-inline constexpr int k_max_batch_draft_graphs = 64;
+inline constexpr int k_max_batch_draft_graphs = 128;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr int k_max_top_k = 32;
@@ -49,7 +49,8 @@ inline constexpr int k_q4_topk_max_blocks = 256;
 inline constexpr int k_q4_max_top_k = 16;
 inline constexpr int k_shortlist_tier0 = 98304;
 inline constexpr int k_shortlist_hot_slots = 512;
-inline constexpr int k_max_shortlist_tiers = 4;
+inline constexpr int k_max_prefix_shortlist_tiers = 4;
+inline constexpr int k_max_shortlist_tiers = 7;
 inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
 inline constexpr int k_exl3_shortlist_hot_strips = 64;
 inline constexpr int k_exl3_shortlist_tail_strips = 4;
@@ -104,7 +105,7 @@ constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_t
         return plan;
     }
     auto push_tier = [&](int v) {
-        if (plan.count >= k_max_shortlist_tiers - 1) return;
+        if (plan.count >= k_max_prefix_shortlist_tiers - 1) return;
         if (v <= k_shortlist_hot_slots + selector_top_k) return;
         if (v > valid_vocab - k_min_margin) return;
         if (plan.count > 0 &&
@@ -448,7 +449,8 @@ bool supports_compact_q4_head(const weights::Dense& w) noexcept;
 
 bool supports_q4_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
-void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream);
+void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream,
+                          const int32_t* prefix_row_map = nullptr);
 
 void prewarm_topk_attributes();
 
@@ -637,6 +639,9 @@ class DFlash2 final : public draft::Drafter {
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
+    void init_slot_checkpoints(int count) override;
+    void save_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream stream) override;
+    bool restore_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream stream) override;
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
@@ -662,6 +667,7 @@ class DFlash2 final : public draft::Drafter {
         int prefix_strips = 0;
         int map_strips = 0;
         int32_t* strip_map_dev = nullptr;
+        int q4_required_vocab = 0;
     };
 
     void init_shortlist(Stream stream);
@@ -742,10 +748,12 @@ class DFlash2 final : public draft::Drafter {
     int shortlist_pin_phase_ = 0;
     int32_t* shortlist_map_dev_ = nullptr;
     cuda::PinnedHost shortlist_hot_pinned_{};
-    std::vector<uint8_t> hot_mask_;
+    std::vector<uint16_t> hot_mask_;
     std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring_{};
     std::array<int, k_max_shortlist_tiers - 1> hot_cursor_{};
+    std::array<int, k_max_shortlist_tiers - 1> hot_init_base_{};
     std::array<uint32_t, k_max_shortlist_tiers - 1> hot_gen_{};
+    bool segmented_shortlist_ = false;
     int obs_count_ = 0;
     int win_pos_ = 0;
     std::array<uint32_t, k_max_shortlist_tiers - 1> miss_mask_{};
@@ -758,6 +766,17 @@ class DFlash2 final : public draft::Drafter {
         std::array<int, k_max_shortlist_tiers - 1> hot_cursor{};
         std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring{};
     };
+
+    struct SlotCheckpoint {
+        int prefix_tokens = 0;
+        bool has_solo_shortlist = false;
+        ShortlistState shortlist{};
+    };
+
+    ShortlistState shortlist_state() const noexcept;
+    void restore_shortlist_state(const ShortlistState& saved) noexcept;
+    cuda::DeviceBuffer slot_checkpoint_rings_;
+    std::vector<SlotCheckpoint> slot_checkpoints_;
 
     void rebuild_hot_mask() noexcept;
     bool parse_checkpoint_meta(std::span<const int32_t> ctx_tokens, int& out_length,
@@ -781,6 +800,7 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
+    int compact_q4_tier_ = -1;
     std::size_t vram_reserve_bytes_ = 0;
 
     int slot_count_ = 1;

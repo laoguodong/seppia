@@ -138,6 +138,7 @@ class Loop {
         int kv_synced_tokens = 0;
         int yields_so_far = 0;
         int neural_synced_pos = -1;
+        bool has_complete_draft_prefix = false;
         int suffix_synced_pos = -1;
         bool is_prefilling = true;
         bool solo_spec_tried = false;
@@ -187,6 +188,7 @@ class Loop {
         std::vector<int32_t> tokens;
         std::vector<tier::ImageDigest> image_digests;
         bool drafter_synced = false;
+        bool has_complete_draft_prefix = false;
     };
 
     struct PendingBatchDraft {
@@ -269,6 +271,9 @@ class Loop {
     bool ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
                                std::vector<KvStepAllocation>& out_allocs);
     void ensure_sealkv_private_page(ActiveReq& ar);
+    void restore_checkpoint(int32_t slot_id, const KvMatchResult& match);
+    bool restore_drafter_prefix(int32_t slot_id, int32_t checkpoint_slot,
+                                std::span<const int32_t> prefix);
     void sync_slot_pages(int32_t slot_id);
     void sync_slot_pages_trimmed(int32_t slot_id, int prev_pages);
     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);

@@ -385,9 +385,47 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
         tags_.assign(static_cast<std::size_t>(std::max(1, neural_slots)), 0);
     }
     void reset_slot(int32_t slot_id, Stream) override {
+        ++reset_calls;
+        last_reset_slot_id = slot_id;
         if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < tags_.size()) {
             tags_[static_cast<std::size_t>(slot_id)] = 0;
         }
+    }
+    void init_slot_checkpoints(int count) override {
+        ++init_slot_checkpoints_calls;
+        slot_checkpoints_.assign(static_cast<std::size_t>(std::max(0, count)), {});
+    }
+    void save_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream) override {
+        ++checkpoint_save_calls;
+        last_checkpoint_prefix_tokens = prefix_tokens;
+        if (id < 0 || static_cast<std::size_t>(id) >= slot_checkpoints_.size()) return;
+        SlotCheckpoint& checkpoint = slot_checkpoints_[static_cast<std::size_t>(id)];
+        checkpoint.prefix_tokens = prefix_tokens;
+        checkpoint.tag = slot_id >= 0 && static_cast<std::size_t>(slot_id) < tags_.size()
+                             ? tags_[static_cast<std::size_t>(slot_id)]
+                             : 0;
+    }
+    bool restore_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream) override {
+        ++checkpoint_restore_calls;
+        if (fail_next_checkpoint_restore) {
+            fail_next_checkpoint_restore = false;
+            last_checkpoint_restore_succeeded = false;
+            return false;
+        }
+        if (id < 0 || static_cast<std::size_t>(id) >= slot_checkpoints_.size() || slot_id < 0 ||
+            static_cast<std::size_t>(slot_id) >= tags_.size()) {
+            return false;
+        }
+        const SlotCheckpoint& checkpoint = slot_checkpoints_[static_cast<std::size_t>(id)];
+        last_checkpoint_restore_succeeded =
+            checkpoint.prefix_tokens == prefix_tokens && prefix_tokens > 0;
+        if (!last_checkpoint_restore_succeeded) return false;
+        ++checkpoint_restore_successes;
+        tags_[static_cast<std::size_t>(slot_id)] = checkpoint.tag;
+        return true;
+    }
+    void invalidate_slot_checkpoints() {
+        for (SlotCheckpoint& checkpoint : slot_checkpoints_) checkpoint.prefix_tokens = 0;
     }
     void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
                       const uint16_t*, Stream) override {
@@ -435,11 +473,26 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     draft::SlotCaps caps_override{32, 64, 3};
     std::function<void(draft::Source)> on_propose;
     int init_slots_calls = 0;
+    int init_slot_checkpoints_calls = 0;
     int last_neural_slots = 0;
     int last_suffix_slots = 0;
+    int checkpoint_save_calls = 0;
+    int checkpoint_restore_calls = 0;
+    int checkpoint_restore_successes = 0;
+    int last_checkpoint_prefix_tokens = 0;
+    bool last_checkpoint_restore_succeeded = false;
+    int reset_calls = 0;
+    int last_reset_slot_id = -1;
+    bool fail_next_checkpoint_restore = false;
 
   private:
+    struct SlotCheckpoint {
+        int prefix_tokens = 0;
+        int32_t tag = 0;
+    };
+
     std::vector<int32_t> tags_;
+    std::vector<SlotCheckpoint> slot_checkpoints_;
 };
 
 void test_select_head_path_crossover() {
@@ -538,6 +591,60 @@ void test_plan_pure_functions() {
     SEPPIA_TEST_EQ(plan::slot(8, occ), 0);
     occ.fill(true);
     SEPPIA_TEST_EQ(plan::slot(8, occ), -1);
+}
+
+models::BatchSpec make_qwen4_capability_spec() noexcept;
+
+void test_runtime_pool_checkpoint_memory_accounting() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_page_bytes = 2u * k_mib;
+    constexpr std::size_t k_drafter_checkpoint_bytes = 3u * k_mib;
+    auto spec = make_qwen4_capability_spec();
+    spec.checkpoint_bytes = 100u * k_mib;
+    spec.kv_page_bytes = k_page_bytes;
+
+    FakeBatchRuntime sealed_runtime(spec);
+    sealed_runtime.kv_format_override = kv::Format::seal4;
+    FakeMultiSlotDrafter sealed_drafter;
+    sealed_drafter.caps_override.neural_checkpoint_bytes = k_drafter_checkpoint_bytes;
+    sealed_runtime.bind_drafter(&sealed_drafter);
+    auto opts = plan::RuntimePoolOptions{
+        .requested_max_batch_slots = 8,
+        .plan_recommended_max_slots = 8,
+        .target_ctx_tokens = 4096,
+        .free_vram_bytes = std::size_t{2} << 30,
+        .host_ram_available_bytes = std::size_t{16} << 30,
+        .cache_is_enabled = true,
+    };
+    const plan::PoolPlanResult actual =
+        plan::init_runtime_pool(sealed_runtime, &sealed_drafter, opts);
+    const std::size_t sealed_tail_bytes =
+        static_cast<std::size_t>((kv::k_seal_eff_tail_tokens + spec.page_tokens - 1) /
+                                 spec.page_tokens) *
+        k_page_bytes;
+    plan::PoolPlanInput expected_input{};
+    expected_input.spec = spec;
+    expected_input.spec.checkpoint_bytes +=
+        sealed_tail_bytes + k_drafter_checkpoint_bytes;
+    expected_input.draft_caps = sealed_drafter.slot_caps();
+    expected_input.requested_max_batch_slots = opts.requested_max_batch_slots;
+    expected_input.target_ctx_tokens = opts.target_ctx_tokens;
+    expected_input.free_vram_bytes = opts.free_vram_bytes;
+    expected_input.vram_reserve_bytes = opts.vram_floor_bytes;
+    expected_input.host_ram_available_bytes = opts.host_ram_available_bytes;
+    expected_input.kv_grow = opts.kv_grow;
+    expected_input.use_multi_slot_spec = opts.use_multi_slot_spec;
+    const plan::PoolPlanResult expected = plan::pool(expected_input);
+    SEPPIA_TEST_EQ(actual.pool.checkpoint_slots, expected.pool.checkpoint_slots);
+    SEPPIA_TEST_EQ(sealed_drafter.init_slot_checkpoints_calls,
+                   actual.pool.checkpoint_slots);
+
+    FakeBatchRuntime disabled_runtime(spec);
+    disabled_runtime.bind_drafter(&sealed_drafter);
+    opts.cache_is_enabled = false;
+    (void)plan::init_runtime_pool(disabled_runtime, &sealed_drafter, opts);
+    SEPPIA_TEST_EQ(disabled_runtime.batch_spec().checkpoint_slots, 0);
+    SEPPIA_TEST_EQ(disabled_runtime.batch_spec().checkpoint_bytes, spec.checkpoint_bytes);
 }
 
 void test_loop_concurrent_c8_and_spec_verify() {
@@ -692,6 +799,109 @@ void test_loop_checkpoint_warm_and_clear_caches() {
         p, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; }, {},
         [&](int r, int) { reused = r; });
     SEPPIA_TEST_EQ(reused, 0);
+}
+
+void test_drafter_checkpoint_lifecycle() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.checkpoint_slots = 2;
+    spec.max_neural_spec_slots = 4;
+    spec.max_spec_verify_rows = 16;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({4, 256, 256, 2, 16});
+    FakeMultiSlotDrafter drafter;
+    drafter.caps_override.neural_checkpoint_bytes = 1;
+    drafter.init_slots(4, 0, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg,
+                      engine::LoopHostOps{.on_worker_start = [&] {
+                          drafter.init_slot_checkpoints(2);
+                      }});
+
+    std::vector<int32_t> prompt_a(64);
+    for (int i = 0; i < static_cast<int>(prompt_a.size()); ++i) {
+        prompt_a[static_cast<std::size_t>(i)] = 100 + i;
+    }
+    std::vector<int32_t> prompt_b(64);
+    for (int i = 0; i < static_cast<int>(prompt_b.size()); ++i) {
+        prompt_b[static_cast<std::size_t>(i)] = 500 + i;
+    }
+
+    const GenerateStats first = loop.generate(
+        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(first.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(drafter.checkpoint_save_calls, 1);
+    SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
+
+    const int resets_before_request_b = drafter.reset_calls;
+    (void)loop.generate(Prompt{.ids = prompt_b}, 0, Sampling{}, {},
+                        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(drafter.reset_calls > resets_before_request_b);
+    SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
+
+    const int restores_before_hit = drafter.checkpoint_restore_calls;
+    const GenerateStats reused = loop.generate(
+        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(reused.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(reused.reused_tokens, 64);
+    SEPPIA_TEST_EQ(drafter.checkpoint_restore_calls, restores_before_hit + 1);
+    SEPPIA_TEST_EQ(drafter.checkpoint_restore_successes, 1);
+    SEPPIA_TEST_EQ(drafter.last_reset_slot_id, 0);
+
+    drafter.fail_next_checkpoint_restore = true;
+    const GenerateStats replayed = loop.generate(
+        Prompt{.ids = prompt_a}, 0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(replayed.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(replayed.reused_tokens, 64);
+    SEPPIA_TEST_EQ(drafter.checkpoint_restore_successes, 1);
+    loop.clear_caches();
+
+    const int saves_before_incomplete = drafter.checkpoint_save_calls;
+    FakeBatchRuntime incomplete_runtime(spec);
+    incomplete_runtime.init_batch_pool({4, 256, 256, 2, 16});
+    FakeMultiSlotDrafter incomplete_drafter;
+    incomplete_drafter.caps_override.neural_checkpoint_bytes = 1;
+    incomplete_drafter.init_slots(4, 0, nullptr);
+    incomplete_runtime.bind_drafter(&incomplete_drafter);
+    engine::Loop incomplete_loop(
+        incomplete_runtime, &incomplete_drafter, nullptr, cfg,
+        engine::LoopHostOps{.on_worker_start = [&] {
+            incomplete_drafter.init_slot_checkpoints(2);
+            incomplete_drafter.save_slot_checkpoint(0, 0, 64, nullptr);
+            incomplete_drafter.reset_slot(0, nullptr);
+            incomplete_drafter.save_slot_checkpoint(1, 0, 64, nullptr);
+            incomplete_drafter.reset_slot(0, nullptr);
+        }});
+    (void)incomplete_loop.generate(Prompt{.ids = prompt_a}, 0, Sampling{}, {},
+                                   [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(incomplete_drafter.checkpoint_save_calls >= 1);
+    incomplete_drafter.invalidate_slot_checkpoints();
+    std::vector<int32_t> prompt_c(128);
+    std::copy(prompt_a.begin(), prompt_a.end(), prompt_c.begin());
+    for (int i = 64; i < static_cast<int>(prompt_c.size()); ++i) {
+        prompt_c[static_cast<std::size_t>(i)] = 700 + i;
+    }
+    const GenerateStats incomplete = incomplete_loop.generate(
+        Prompt{.ids = prompt_c, .checkpoint_splits = {96, 0, 0, 0}, .checkpoint_split_count = 1},
+        0, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(incomplete.finish, FinishReason::length);
+    SEPPIA_TEST_EQ(incomplete.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(incomplete.reused_tokens, 64);
+    SEPPIA_TEST_EQ(incomplete_drafter.checkpoint_restore_successes, 0);
+    SEPPIA_TEST_CHECK(incomplete_drafter.checkpoint_save_calls >= 2);
+    SEPPIA_TEST_EQ(incomplete_drafter.last_checkpoint_prefix_tokens, 0);
+    SEPPIA_TEST_EQ(drafter.checkpoint_save_calls, saves_before_incomplete);
+    incomplete_loop.clear_caches();
 }
 
 models::BatchSpec make_qwen4_capability_spec() noexcept {
@@ -3360,11 +3570,13 @@ int main() {
     return seppia::test::run("engine_loop", [] {
         test_select_head_path_crossover();
         test_plan_pure_functions();
+        test_runtime_pool_checkpoint_memory_accounting();
         test_plan_pool_24g_and_32g_qwen4_footprints();
         test_init_runtime_pool_single_shot_no_poison();
         test_loop_concurrent_c8_and_spec_verify();
         test_loop_slot_error_isolation_and_preemption();
         test_loop_checkpoint_warm_and_clear_caches();
+        test_drafter_checkpoint_lifecycle();
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
         test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
