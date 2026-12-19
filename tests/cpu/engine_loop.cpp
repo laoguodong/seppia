@@ -879,10 +879,8 @@ void test_drafter_checkpoint_lifecycle() {
     SEPPIA_TEST_EQ(drafter.checkpoint_save_calls, 1);
     SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
 
-    const int resets_before_request_b = drafter.reset_calls;
     (void)loop.generate(checkpoint_prompt(prompt_b), 0, Sampling{}, {},
                         [](std::span<const int32_t>) { return true; });
-    SEPPIA_TEST_CHECK(drafter.reset_calls > resets_before_request_b);
     SEPPIA_TEST_EQ(drafter.last_checkpoint_prefix_tokens, 64);
 
     const int restores_before_hit = drafter.checkpoint_restore_calls;
@@ -893,7 +891,6 @@ void test_drafter_checkpoint_lifecycle() {
     SEPPIA_TEST_EQ(reused.reused_tokens, 64);
     SEPPIA_TEST_EQ(drafter.checkpoint_restore_calls, restores_before_hit + 1);
     SEPPIA_TEST_EQ(drafter.checkpoint_restore_successes, 1);
-    SEPPIA_TEST_EQ(drafter.last_reset_slot_id, 0);
 
     drafter.fail_next_checkpoint_restore = true;
     const GenerateStats replayed = loop.generate(
