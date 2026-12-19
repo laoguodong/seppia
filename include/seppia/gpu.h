@@ -39,7 +39,7 @@ inline constexpr auto k_preset_names = std::array<std::pair<std::string_view, Pr
 }};
 
 inline constexpr auto k_vision_format_names =
-    std::array<std::pair<std::string_view, VisionFormat>, 6>{{
+    std::array<std::pair<std::string_view, VisionFormat>, 8>{{
         {"auto", VisionFormat::auto_pick},
         {"bf16", VisionFormat::bf16},
         {"fp8", VisionFormat::fp8},
