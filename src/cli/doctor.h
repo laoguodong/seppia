@@ -10,7 +10,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#if __has_include(<format>)
 #include <format>
+namespace seppia::cli {
+namespace fmt_compat = std;
+}
+#else
+#include <spdlog/fmt/fmt.h>
+namespace seppia::cli {
+namespace fmt_compat = fmt;
+}
+#endif
 #include <string>
 #include <string_view>
 #include <vector>
@@ -129,7 +139,7 @@ struct DoctorReport {
 namespace detail {
 
 inline std::string fmt_gb_u64(std::uint64_t bytes) {
-    return std::format("{:.1f} GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    return fmt_compat::format("{:.1f} GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
 inline nlohmann::ordered_json gpu_report_json(const DoctorReport& r) {
@@ -224,44 +234,44 @@ inline nlohmann::ordered_json history_report_json(const DoctorHistoryReport& h) 
 
 inline std::string format_build_value(const DoctorReport& r, std::string_view sep) {
     const std::string cuda_str =
-        r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.build.cuda_toolkit);
+        r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : fmt_compat::format("CUDA {}", r.build.cuda_toolkit);
     const bool l2_on = r.build.l2_hints && (!r.cuda_ok || r.has_l2_evict_first);
     std::string l2_reason = !r.build.l2_hints ? r.build.l2_hints_reason : r.l2_evict_first_reason;
     if (l2_reason.empty()) l2_reason = "needs CUDA 13.4+ toolkit";
-    std::string out = std::format("{}{}{}", cuda_str, sep,
-                                  l2_on ? std::string("l2_hints=on") : std::format("l2_hints=off ({})", l2_reason));
+    std::string out = fmt_compat::format("{}{}{}", cuda_str, sep,
+                                         l2_on ? std::string("l2_hints=on") : fmt_compat::format("l2_hints=off ({})", l2_reason));
     const std::string drv = gpu::format_cuda_version(r.driver_version);
     const std::string rt = gpu::format_cuda_version(r.runtime_version);
-    if (!drv.empty()) out += std::format("{}driver {}", sep, drv);
-    if (!rt.empty() && rt != r.build.cuda_toolkit) out += std::format("{}runtime {}", sep, rt);
-    if (r.has_sm120a_build || r.has_sm120a) out += std::format("{}sm120a", sep);
-    if (r.cuda_ok && r.has_pdl) out += std::format("{}pdl", sep);
+    if (!drv.empty()) out += fmt_compat::format("{}driver {}", sep, drv);
+    if (!rt.empty() && rt != r.build.cuda_toolkit) out += fmt_compat::format("{}runtime {}", sep, rt);
+    if (r.has_sm120a_build || r.has_sm120a) out += fmt_compat::format("{}sm120a", sep);
+    if (r.cuda_ok && r.has_pdl) out += fmt_compat::format("{}pdl", sep);
     return out;
 }
 
 inline std::string format_model_value(const DoctorModelReport& m, std::string_view sep) {
     const std::string path_str =
         os::path_utf8(m.exists && !m.resolved_path.empty() ? m.resolved_path : m.requested_path);
-    if (!m.exists) return std::format("{} (not found)", path_str);
+    if (!m.exists) return fmt_compat::format("{} (not found)", path_str);
     if (!m.ok) {
-        return std::format("{} (invalid: {})", path_str,
-                           m.error.empty() ? std::string_view("unreadable") : std::string_view(m.error));
+        return fmt_compat::format("{} (invalid: {})", path_str,
+                                  m.error.empty() ? std::string_view("unreadable") : std::string_view(m.error));
     }
     const std::string fam = m.family.empty() ? std::string("unknown") : m.family;
-    std::string out = std::format("{} [{}{}{}]", path_str, fam, sep, m.is_gguf ? "gguf" : "safetensors");
-    if (!m.is_gguf && !m.chat_template.empty()) out += std::format("{}template={}", sep, m.chat_template);
-    if (m.has_mtp) out += std::format("{}mtp={}", sep, m.mtp);
-    if (!m.dflash2_path.empty()) out += std::format("{}dflash2={}", sep, os::path_utf8(m.dflash2_path.filename()));
-    if (!m.mmproj_path.empty()) out += std::format("{}mmproj={}", sep, os::path_utf8(m.mmproj_path.filename()));
-    if (!m.ple_env.empty()) out += std::format("{}ple={}", sep, m.ple_env);
+    std::string out = fmt_compat::format("{} [{}{}{}]", path_str, fam, sep, m.is_gguf ? "gguf" : "safetensors");
+    if (!m.is_gguf && !m.chat_template.empty()) out += fmt_compat::format("{}template={}", sep, m.chat_template);
+    if (m.has_mtp) out += fmt_compat::format("{}mtp={}", sep, m.mtp);
+    if (!m.dflash2_path.empty()) out += fmt_compat::format("{}dflash2={}", sep, os::path_utf8(m.dflash2_path.filename()));
+    if (!m.mmproj_path.empty()) out += fmt_compat::format("{}mmproj={}", sep, os::path_utf8(m.mmproj_path.filename()));
+    if (!m.ple_env.empty()) out += fmt_compat::format("{}ple={}", sep, m.ple_env);
     return out;
 }
 
 inline std::string format_cache_value(const DoctorCacheEntry& c, std::string_view sep) {
-    std::string out = std::format("{}{}{}{}{} files ({})", os::path_utf8(c.dir), sep,
-                                  c.writable ? "writable" : "read-only", sep, c.files.size(),
-                                  fmt_gb_u64(c.total_bytes));
-    if (c.free_bytes > 0) out += std::format("{}{} free", sep, fmt_gb_u64(c.free_bytes));
+    std::string out = fmt_compat::format("{}{}{}{}{} files ({})", os::path_utf8(c.dir), sep,
+                                         c.writable ? "writable" : "read-only", sep, c.files.size(),
+                                         fmt_gb_u64(c.total_bytes));
+    if (c.free_bytes > 0) out += fmt_compat::format("{}{} free", sep, fmt_gb_u64(c.free_bytes));
     if (!c.files.empty()) {
         out += " [";
         const std::size_t show = std::min<std::size_t>(c.files.size(), 3);
@@ -281,10 +291,10 @@ inline std::string format_history_value(const DoctorHistoryReport& h, std::strin
         if (h.has_opencode_db && !h.sqlite_ok) tags += ", no libsqlite3";
         oc += " (" + tags + ")";
     }
-    std::string out = std::format("opencode={}{}claude={}", oc, sep, h.has_claude ? "ok" : "none");
+    std::string out = fmt_compat::format("opencode={}{}claude={}", oc, sep, h.has_claude ? "ok" : "none");
     if (!h.suffix_corpus_env.empty()) {
-        out += std::format("{}corpus_env={} ({})", sep, os::path_utf8(h.suffix_corpus_env),
-                           h.has_suffix_corpus_env ? "ok" : "missing");
+        out += fmt_compat::format("{}corpus_env={} ({})", sep, os::path_utf8(h.suffix_corpus_env),
+                                  h.has_suffix_corpus_env ? "ok" : "missing");
     }
     return out;
 }
@@ -313,29 +323,29 @@ inline nlohmann::ordered_json to_json(const DoctorReport& r) {
 inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     namespace pal = palette;
     const std::string_view sep = is_colour ? " \xc2\xb7 " : " | ";
-    const std::string mark = is_colour ? std::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
+    const std::string mark = is_colour ? fmt_compat::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
     auto row = [&](int idx, std::string_view label, const std::string& value) {
         const std::string_view g = (idx < 4) ? std::string_view(mark) : std::string_view("        ");
-        return is_colour ? std::format("{}{}{:<10}{}  {}{}{}\n", g, pal::smoke500, label, pal::reset,
-                                       pal::bone100, value, pal::reset)
-                         : std::format("{}{:<10}  {}\n", g, label, value);
+        return is_colour ? fmt_compat::format("{}{}{:<10}{}  {}{}{}\n", g, pal::smoke500, label, pal::reset,
+                                              pal::bone100, value, pal::reset)
+                         : fmt_compat::format("{}{:<10}  {}\n", g, label, value);
     };
 
-    std::string out = is_colour ? std::format("{}{}sfumato \xc2\xb7 seppia doctor{}  {}v{}{}\n",
-                                              mark, pal::bone_bold, pal::reset, pal::smoke400, r.version, pal::reset)
-                                : std::format("{}sfumato - seppia doctor  v{}\n", mark, r.version);
+    std::string out = is_colour ? fmt_compat::format("{}{}sfumato \xc2\xb7 seppia doctor{}  {}v{}{}\n",
+                                                     mark, pal::bone_bold, pal::reset, pal::smoke400, r.version, pal::reset)
+                                : fmt_compat::format("{}sfumato - seppia doctor  v{}\n", mark, r.version);
     const std::string gpu_val =
-        r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
-                                detail::fmt_gb_u64(r.vram_free_bytes), detail::fmt_gb_u64(r.vram_total_bytes),
-                                sep, r.support_status)
+        r.cuda_ok ? fmt_compat::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
+                                       detail::fmt_gb_u64(r.vram_free_bytes), detail::fmt_gb_u64(r.vram_total_bytes),
+                                       sep, r.support_status)
                   : (r.gpu_error.empty() ? std::string("not detected (CUDA device unavailable)")
-                                         : std::format("not detected ({})", r.gpu_error));
+                                         : fmt_compat::format("not detected ({})", r.gpu_error));
     out += row(1, "gpu", gpu_val);
     out += row(2, "build", detail::format_build_value(r, sep));
     out += row(3, "host",
                r.ram_total_bytes > 0
-                   ? std::format("{} / {} free RAM", detail::fmt_gb_u64(r.ram_avail_bytes),
-                                 detail::fmt_gb_u64(r.ram_total_bytes))
+                   ? fmt_compat::format("{} / {} free RAM", detail::fmt_gb_u64(r.ram_avail_bytes),
+                                        detail::fmt_gb_u64(r.ram_total_bytes))
                    : std::string("unknown"));
 
     int next_row = 4;

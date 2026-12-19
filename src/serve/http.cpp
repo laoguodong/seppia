@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "serve/admin_ui.h"
-#include "serve/async_server.h"
+#include "serve/reactor.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
 #include "serve/protocol.h"
@@ -35,6 +35,7 @@ bool is_mode_b_admin_path(std::string_view path) noexcept {
            path == "/metrics" || path == "/admin/events" || path == "/admin/requests" ||
            (path.starts_with("/admin/requests/") && path.ends_with("/cancel")) ||
            path == "/admin/drain" || path == "/admin/resume" || path == "/admin/cache/flush" ||
+           path == "/admin/cache/park" ||
            path == "/admin/models/load" || path == "/admin/models/unload" ||
            path == "/admin/models/sleep" || path == "/admin/models/wake" ||
            path == "/admin/lora/load" || path == "/admin/lora/unload" || path == "/admin/limits";

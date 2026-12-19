@@ -28,6 +28,7 @@
 #include <unistd.h>
 #if defined(__linux__) && defined(O_DIRECT)
 #include <linux/io_uring.h>
+#include <linux/version.h>
 #include <sys/syscall.h>
 #endif
 #endif
@@ -229,7 +230,11 @@ struct DirectUring {
             const uint32_t idx = tail & sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof(sqe));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
             sqe.opcode = IORING_OP_READ;
+#else
+            sqe.opcode = 22;
+#endif
             sqe.fd = fd;
             sqe.off = static_cast<uint64_t>(batch[i].aligned_offset_bytes);
             sqe.addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(batch[i].aligned_dst));
@@ -540,6 +545,44 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
                          std::memory_order_release);
     }
     return *this;
+}
+
+void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
+#ifdef _WIN32
+    if (handle_ == nullptr) return;
+    close();
+    HANDLE h = CreateFileW(path_.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("DirectWriter::truncate_and_close: cannot reopen " +
+                                 path_utf8(path_) + " (win32 error " +
+                                 std::to_string(GetLastError()) + ")");
+    }
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(exact_bytes);
+    const bool ok =
+        SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(h) != 0;
+    const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    (void)CloseHandle(h);
+    if (!ok) {
+        throw std::runtime_error("DirectWriter::truncate_and_close: SetEndOfFile failed for " +
+                                 path_utf8(path_) + " (win32 error " + std::to_string(err) + ")");
+    }
+#else
+    if (fd_ < 0) return;
+    const int fd = fd_;
+    fd_ = -1;
+    is_direct_.store(false, std::memory_order_release);
+    const bool ok = (::ftruncate(fd, static_cast<off_t>(exact_bytes)) == 0);
+    const int err = ok ? 0 : errno;
+    (void)::close(fd);
+    if (!ok) {
+        throw std::runtime_error("DirectWriter::truncate_and_close: ftruncate failed for " +
+                                 path_utf8(path_) + ": " +
+                                 std::generic_category().message(err));
+    }
+#endif
 }
 
 void DirectWriter::close() noexcept {

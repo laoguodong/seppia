@@ -3,6 +3,8 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
+#include "seppia/model_config.h"
+#include "seppia/weights.h"
 
 #include <cuda_runtime.h>
 
@@ -13,15 +15,19 @@
 namespace seppia::kernels::moe {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_mxfp4_max_decode_m = 16;
+inline constexpr int k_mxfp4_max_slots = 160;
+inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_tile_rows_decode = 16;
 inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
-enum class TileSpec : uint8_t {
-    generic = 0,
-    h2304_i1152_e128,
-    h2048_i512_e256,
-};
+using TileSpec = MoeTileSpec;
+using kernels::is_supported_moe_act_layout;
+using kernels::MoeAct;
+using kernels::resolve_up_act_mode;
+using Shape = MoeShape;
+using kernels::UpActMode;
 
 struct LaunchPolicy {
     int cc = 0;
@@ -34,28 +40,6 @@ struct LaunchPolicy {
     bool block_scaled_mma = false;
     bool split_down_nvfp4 = true;
     bool split_down_mxfp8 = false;
-};
-
-struct Shape {
-    int hidden = 2304;
-    int inter = 1152;
-    int experts = 128;
-    int top_k = 8;
-    bool softcap_act = true;
-
-    constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
-        return hidden == h && inter == i && experts == e && top_k == k;
-    }
-
-    constexpr TileSpec tile_spec() const noexcept {
-        if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
-        if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
-        return TileSpec::generic;
-    }
-
-    constexpr bool has_fast_tile() const noexcept {
-        return tile_spec() != TileSpec::generic;
-    }
 };
 
 struct WorkspaceBytes {
@@ -165,17 +149,30 @@ constexpr std::size_t decode_counter_bytes(int max_m, const Shape& shape = {}) n
 }
 
 constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
-    return math::align_up(static_cast<std::size_t>(down_tiles(hidden)) * 2u *
+    return math::align_up(static_cast<std::size_t>(down_tiles(hidden)) * 4u *
                               static_cast<std::size_t>(k_max_decode_m) *
                               static_cast<std::size_t>(k_tile_rows_decode) * sizeof(float),
                           k_workspace_align_bytes);
 }
 
-inline constexpr std::size_t k_s8tc_wl_bytes = 1536u;
+inline constexpr int k_s8tc_max_decode_m = 64;
+inline constexpr std::size_t k_s8tc_wl_bytes = 12288u;
 
-constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {
+struct SharedExpert {
+    weights::Dense gate{};
+    weights::Dense up{};
+    weights::Dense down{};
+    void* out_bf16 = nullptr;
+
+    constexpr int inter() const noexcept { return gate.rows; }
+};
+static_assert(std::is_trivially_copyable_v<SharedExpert>);
+static_assert(!std::is_polymorphic_v<SharedExpert>);
+
+constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {},
+                                                int shared_inter = 0) noexcept {
     if (max_m <= 0 || shape.hidden <= 0 || shape.inter <= 0 || shape.top_k <= 0) return 0;
-    const int m = max_m > k_max_decode_m ? k_max_decode_m : max_m;
+    const int m = max_m > k_s8tc_max_decode_m ? k_s8tc_max_decode_m : max_m;
     const std::size_t nslots = static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
     const std::size_t wl_bytes = math::align_up(k_s8tc_wl_bytes, k_workspace_align_bytes);
     const std::size_t x_blks =
@@ -187,11 +184,18 @@ constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = 
     const std::size_t inter_q8_bytes =
         math::align_up(inter_blks * 32u, k_workspace_align_bytes) +
         math::align_up(inter_blks * 8u, k_workspace_align_bytes);
+    std::size_t sh_q8_bytes = 0;
+    if (shared_inter > 0) {
+        const std::size_t sh_blks =
+            static_cast<std::size_t>(m) * static_cast<std::size_t>(shared_inter / 32);
+        sh_q8_bytes = math::align_up(sh_blks * 32u, k_workspace_align_bytes) +
+                      math::align_up(sh_blks * 8u, k_workspace_align_bytes);
+    }
     const std::size_t part_bytes =
         math::align_up(nslots * static_cast<std::size_t>(shape.hidden) * sizeof(float),
                        k_workspace_align_bytes);
     const std::size_t tail_bytes = x_q8_bytes > part_bytes ? x_q8_bytes : part_bytes;
-    return wl_bytes + inter_q8_bytes + tail_bytes;
+    return wl_bytes + inter_q8_bytes + sh_q8_bytes + tail_bytes;
 }
 
 constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& shape = {}) noexcept {
@@ -218,7 +222,7 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
         (policy.split_down_nvfp4 || policy.split_down_mxfp8 ||
          ((policy.sms >= 100 || policy.sms > down_tiles(shape.hidden)) && max_m > 1));
     const std::size_t q8_blks =
-        (m_clamped > 1 && shape.inter > 0 && shape.top_k > 0)
+        (m_clamped >= 1 && shape.inter > 0 && shape.top_k > 0)
             ? static_cast<std::size_t>(m_clamped) * static_cast<std::size_t>(shape.top_k) *
                   static_cast<std::size_t>(shape.inter / 32)
             : 0;
@@ -228,8 +232,9 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
                     : 0;
     const std::size_t split_u_dec = has_split_u ? decode_split_u_bytes(shape.hidden) : 0;
     const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
+    const int s8tc_m = max_m > k_s8tc_max_decode_m ? k_s8tc_max_decode_m : max_m;
     const std::size_t s8tc_dec =
-        m_clamped > 1 ? s8tc_decode_scratch_bytes(m_clamped, shape) : 0;
+        s8tc_m > 1 ? s8tc_decode_scratch_bytes(s8tc_m, shape) : 0;
     const std::size_t dec_base =
         split_dec > (q8_dec + split_u_dec) ? split_dec : (q8_dec + split_u_dec);
     const std::size_t dec = dec_base > s8tc_dec ? dec_base : s8tc_dec;
@@ -275,6 +280,9 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept;
 
+bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert& shared, int m,
+                                       const Shape& shape) noexcept;
+
 void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
@@ -287,7 +295,8 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape = {}, const float2* delta_gu = nullptr,
                                 const int32_t* x_q8_qs = nullptr,
-                                const float* x_q8_ds = nullptr);
+                                const float* x_q8_ds = nullptr,
+                                const SharedExpert* shared = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
@@ -308,7 +317,9 @@ void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertForm
                          cudaStream_t stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);
+          int32_t* counts, cudaStream_t stream, const Shape& shape = {},
+          RouterScore score = RouterScore::sigmoid, float routed_scaling_factor = 1.0f,
+          const float* bias_alt_f32 = nullptr, const uint8_t* alt_bias_mask = nullptr);
 
 void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
@@ -332,6 +343,46 @@ void wgemm_gate_up_nvfp4(const Expert& expert, const uint8_t* x_codes, const uin
 void wgemm_down_nvfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
                       const float* act_factors, int tokens, const RouteWork& work,
                       uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                           const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_mxfp4(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
+                    uint8_t* out_scales, cudaStream_t stream);
+
+void wgemm_gate_up_mxfp4(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
+                         int tokens, const RouteWork& work, uint16_t* act_bf16,
+                         const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
+                      int tokens, const RouteWork& work, uint16_t* down_bf16,
+                      const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp4_w4a8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                                const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void wgemm_gate_up_mxfp4_w4a8_quant(const Expert& expert, const uint8_t* x_codes,
+                                    const uint8_t* x_scales, int tokens, const RouteWork& work,
+                                    uint8_t* act_mx_codes, uint8_t* act_mx_scales,
+                                    const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp4_w4a8(const Expert& expert, const uint8_t* act_codes,
+                           const uint8_t* act_scales, int tokens, const RouteWork& work,
+                           uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                                const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_mxfp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
+                    uint8_t* out_scales, cudaStream_t stream);
+
+void wgemm_gate_up_mxfp8_120a(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
+                              int tokens, const RouteWork& work, uint16_t* act_bf16,
+                              const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp8_120a(const Expert& expert, const uint8_t* act_codes,
+                           const uint8_t* act_scales, int tokens, const RouteWork& work,
+                           uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
@@ -395,6 +446,8 @@ void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx,
                        int32_t* slot_to_pos, float* z_buf, float* z_sum, const Shape& shape,
                        cudaStream_t stream);
 
+inline constexpr int k_exl3_moe_max_m = 16;
+
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 
 std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept;
@@ -403,6 +456,9 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const Expert& expert, void* ws, std::size_t ws_bytes,
                                 const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape = {}, uint16_t* opt_act_bf16 = nullptr);
+
+void exl3_reduce_slots_f32(const float* slot_partials, int m, int top_k, int hidden, float* out_f32,
+                           cudaStream_t stream);
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept;
 

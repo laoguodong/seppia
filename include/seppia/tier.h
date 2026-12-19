@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,11 +42,11 @@ enum class CacheIsolation : uint8_t {
 };
 
 inline constexpr auto k_cache_isolation_names =
-    std::to_array<std::pair<std::string_view, CacheIsolation>>({
+    std::array<std::pair<std::string_view, CacheIsolation>, 3>{{
         {"global", CacheIsolation::global},
         {"tenant", CacheIsolation::tenant},
         {"off", CacheIsolation::off},
-    });
+    }};
 
 constexpr std::string_view name_of(CacheIsolation mode) noexcept {
     return lookup_name(k_cache_isolation_names, mode);
@@ -55,6 +56,10 @@ constexpr std::optional<CacheIsolation> parse_cache_isolation(std::string_view t
     return lookup_value(k_cache_isolation_names, text);
 }
 
+constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
+    return mode == CacheIsolation::off ? 0ULL : tenant_ns;
+}
+
 enum class RecurrentStateDtype : uint8_t {
     fp32 = 0,
     fp16 = 1,
@@ -62,11 +67,11 @@ enum class RecurrentStateDtype : uint8_t {
 };
 
 inline constexpr auto k_recurrent_state_dtype_names =
-    std::to_array<std::pair<std::string_view, RecurrentStateDtype>>({
+    std::array<std::pair<std::string_view, RecurrentStateDtype>, 3>{{
         {"fp32", RecurrentStateDtype::fp32},
         {"fp16", RecurrentStateDtype::fp16},
         {"bf16", RecurrentStateDtype::bf16},
-    });
+    }};
 
 constexpr std::string_view name_of(RecurrentStateDtype dtype) noexcept {
     return lookup_name(k_recurrent_state_dtype_names, dtype);
@@ -175,6 +180,13 @@ class Store {
         std::span<const ImageDigest> images = {}) const = 0;
     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
 
+    using ChunkWriter =
+        std::function<bool(std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
+                           bool host_is_pinned, Stream stream)>;
+    using ChunkReader =
+        std::function<bool(std::size_t offset_bytes, std::size_t chunk_bytes,
+                           const std::byte* host_src, bool host_is_pinned, Stream stream)>;
+
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                          Stream stream, uint64_t protected_id = 0) = 0;
     virtual bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) = 0;
@@ -183,9 +195,28 @@ class Store {
                                                uint64_t protected_id = 0) = 0;
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
+    virtual std::optional<uint64_t> park_chunked(Entry entry, std::size_t total_bytes,
+                                                 const ChunkWriter& write_chunk, Stream stream,
+                                                 uint64_t protected_id = 0) {
+        std::vector<std::byte> blob(total_bytes);
+        if (total_bytes > 0 && !write_chunk(0, total_bytes, blob.data(), false, stream)) {
+            return std::nullopt;
+        }
+        return park_bytes(std::move(entry), blob, protected_id);
+    }
+
+    virtual bool restore_chunked(uint64_t id, std::size_t total_bytes,
+                                 const ChunkReader& read_chunk, Stream stream) {
+        std::vector<std::byte> blob(total_bytes);
+        if (!restore_bytes(id, blob)) return false;
+        return total_bytes == 0 || read_chunk(0, total_bytes, blob.data(), false, stream);
+    }
+
     virtual void remove(uint64_t id) = 0;
     virtual void clear(TierMask mask = TierMask::all) = 0;
     virtual Stats stats() const = 0;
+    virtual std::vector<std::shared_ptr<const Meta>> list_entries() const { return {}; }
+    virtual std::size_t flush_to_disk() { return 0; }
 };
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;

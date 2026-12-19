@@ -1,4 +1,6 @@
 #include "kernels/common/s8tc_moe_layout.h"
+#include "kernels/dense/dense.h"
+#include "models/common/weight_helpers.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
 #include "weights/repack_moe.h"
@@ -7,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -85,6 +88,12 @@ int main() {
         Policy diff_dir = host_off;
         diff_dir.quant_override_dir = "/tmp/gptq_int4";
         SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_dir));
+
+        Policy diff_repack = host_off;
+        diff_repack.dense_fp8_repack = true;
+        SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_repack));
+        SEPPIA_TEST_CHECK(summarize(diff_repack).find("dense_fp8_repack") != std::string::npos);
+        SEPPIA_TEST_CHECK(summarize(host_off).find("dense_fp8_repack") == std::string::npos);
     }
 
     SEPPIA_TEST_THROWS((void)parse_overrides("L0-24:bf16");, std::invalid_argument);
@@ -188,6 +197,63 @@ int main() {
         ok_blk32.cols = 48;
         validate_dense(ok_blk32);
 
+        gpu::Facts sm120_facts{};
+        sm120_facts.has_block_scaled_mma = true;
+        sm120_facts.sms = 170;
+        gpu::Facts pro6000_facts = sm120_facts;
+        pro6000_facts.sms = 188;
+        gpu::Facts non_sm120_facts{};
+        non_sm120_facts.has_block_scaled_mma = false;
+        Dense lt_mxfp8{};
+        lt_mxfp8.data = dummy_buf;
+        lt_mxfp8.scales = dummy_buf;
+        lt_mxfp8.swizzled_scales = dummy_buf;
+        lt_mxfp8.rows = 2048;
+        lt_mxfp8.cols = 2048;
+        lt_mxfp8.format = DenseFormat::mxfp8;
+        static_assert(kernels::dense::k_mxfp8_lt_min_m == 16);
+        static_assert(kernels::dense::k_mxfp8_lt_mid_min_m == 48);
+        static_assert(kernels::dense::k_mxfp8_lt_wide_min_m == 96);
+        for (const gpu::Facts& f : {sm120_facts, pro6000_facts}) {
+            SEPPIA_TEST_EQ(kernels::dense::mxfp8_cublaslt_min_m(lt_mxfp8, f), 16);
+            for (int m : {1, 8, 9, 12, 15}) {
+                SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, f));
+            }
+            for (int m : {16, 20, 24, 32, 48, 64}) {
+                SEPPIA_TEST_CHECK(kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, f));
+                SEPPIA_TEST_CHECK(
+                    !kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, non_sm120_facts));
+            }
+            Dense mid_n = lt_mxfp8;
+            mid_n.rows = 9216;
+            SEPPIA_TEST_EQ(kernels::dense::mxfp8_cublaslt_min_m(mid_n, f), 48);
+            for (int m : {16, 24, 32, 47}) {
+                SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(mid_n, m, f));
+            }
+            for (int m : {48, 64, 128}) {
+                SEPPIA_TEST_CHECK(kernels::dense::supports_mxfp8_cublaslt_shape(mid_n, m, f));
+            }
+            Dense wide_n = lt_mxfp8;
+            wide_n.rows = 12288;
+            SEPPIA_TEST_EQ(kernels::dense::mxfp8_cublaslt_min_m(wide_n, f), 96);
+            for (int m : {16, 24, 32, 48, 64, 95}) {
+                SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(wide_n, m, f));
+            }
+            for (int m : {96, 128, 512}) {
+                SEPPIA_TEST_CHECK(kernels::dense::supports_mxfp8_cublaslt_shape(wide_n, m, f));
+            }
+        }
+        Dense no_swz = lt_mxfp8;
+        no_swz.swizzled_scales = nullptr;
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(no_swz, 16, sm120_facts));
+        Dense narrow_k = lt_mxfp8;
+        narrow_k.cols = 128;
+        SEPPIA_TEST_CHECK(
+            !kernels::dense::supports_mxfp8_cublaslt_shape(narrow_k, 16, sm120_facts));
+        Dense short_n = lt_mxfp8;
+        short_n.rows = 48;
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(short_n, 16, sm120_facts));
+
         Expert ok_ex{};
         ok_ex.w13 = dummy_buf;
         ok_ex.w13_scale = &dummy_sc;
@@ -219,7 +285,9 @@ int main() {
         static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q2_k, GateUpLayout::split, 512, 2048));
         static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q3_k, GateUpLayout::split, 512, 2048));
         static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4096));
-        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4352));
+        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 5120));
+        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8192));
+        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8448));
         static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 2304, 1152));
         static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 24, 256));
         static_assert(!supports_moe_s8tc(ExpertFormat::q5_k, 512, 2048));
@@ -414,6 +482,103 @@ int main() {
         SEPPIA_TEST_THROWS(
             repack_moe_s8tc_host_inplace(dummy, 1, 16, 256, ExpertFormat::q5_k);,
             std::runtime_error);
+    }
+
+    {
+        static_assert(k_dense_names.size() == 30);
+        static_assert(k_expert_names.size() == 29);
+        static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
+        static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
+        static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
+
+        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::q4_1));
+        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::q5_1));
+        static_assert(kernels::dense::q8_1_needs_sum(DenseFormat::iq1_s));
+        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::iq1_m));
+        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::q2_0));
+        static_assert(!kernels::dense::q8_1_needs_sum(DenseFormat::iq3_s));
+
+        static_assert(kernels::dense::s8tc_tile_bytes(DenseFormat::iq3_xxs) == 256);
+        static_assert(kernels::dense::s8tc_tile_bytes(DenseFormat::iq3_s) == 288);
+        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_xxs, 16, 256) == 8u * 256u);
+        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 256) == 8u * 288u);
+        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_xxs, 16, 288) == 0);
+        static_assert(kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 288) == 0);
+        static_assert(kernels::dense::s8tc_matrix_bytes(
+                          DenseFormat::iq3_s, std::numeric_limits<int>::max(), 256) == 0 ||
+                      kernels::dense::s8tc_matrix_bytes(DenseFormat::iq3_s, 16, 256) == 2304);
+
+        SEPPIA_TEST_CHECK(!model::storage_to_dense(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!model::storage_to_dense(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(!model::storage_to_expert(Storage::nvfp4_ggml).has_value());
+        SEPPIA_TEST_CHECK(!model::storage_to_expert(Storage::mxfp8_ggml).has_value());
+        SEPPIA_TEST_CHECK(model::storage_to_dense(Storage::q2_0) == DenseFormat::q2_0);
+        SEPPIA_TEST_CHECK(model::storage_to_expert(Storage::q2_0) == ExpertFormat::q2_0);
+        SEPPIA_TEST_CHECK(model::storage_to_dense(Storage::iq1_s) == DenseFormat::iq1_s);
+        SEPPIA_TEST_CHECK(model::storage_to_expert(Storage::iq3_s) == ExpertFormat::iq3_s);
+
+        std::set<uint64_t> hashes;
+        for (DenseFormat df : {DenseFormat::q4_1, DenseFormat::q5_1, DenseFormat::q2_0,
+                               DenseFormat::iq1_s, DenseFormat::iq1_m, DenseFormat::iq2_xxs,
+                               DenseFormat::iq2_xs, DenseFormat::iq2_s, DenseFormat::iq3_xxs,
+                               DenseFormat::iq3_s}) {
+            const Policy p = resolve(df, false, {});
+            SEPPIA_TEST_CHECK(hashes.insert(hash(p)).second);
+        }
+
+        const uint8_t buf[1024]{};
+        Dense d{};
+        d.data = buf;
+        d.rows = 8;
+        d.cols = 256;
+        d.format = DenseFormat::iq1_s;
+        validate_dense(d, 256);
+        const auto sl = slice_rows(d, 2, 3);
+        SEPPIA_TEST_CHECK(sl.has_value());
+        SEPPIA_TEST_EQ(sl->rows, 3);
+        SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - buf, std::ptrdiff_t{2 * 50});
+        SEPPIA_TEST_CHECK(!slice_rows(d, 6, 4).has_value());
+        Dense dm = d;
+        dm.format = DenseFormat::mxfp8_block32;
+        dm.scales = buf;
+        SEPPIA_TEST_CHECK(!slice_rows(dm, 1, 2).has_value());
+
+        Expert ex_m32{};
+        ex_m32.w13 = buf;
+        ex_m32.w13_scale = buf;
+        ex_m32.w2 = buf;
+        ex_m32.w2_scale = buf;
+        ex_m32.w13_format = ExpertFormat::mxfp8_block32;
+        ex_m32.w2_format = ExpertFormat::mxfp8_block32;
+        ex_m32.gate_up = GateUpLayout::split;
+        validate_expert(ex_m32, 64, 64, 4, 2);
+
+        Expert bad_m32 = ex_m32;
+        bad_m32.gate_up = GateUpLayout::interleaved;
+        SEPPIA_TEST_THROWS(validate_expert(bad_m32, 64, 64, 4, 2), std::runtime_error);
+        bad_m32 = ex_m32;
+        bad_m32.w13_scale = nullptr;
+        SEPPIA_TEST_THROWS(validate_expert(bad_m32, 64, 64, 4, 2), std::runtime_error);
+        SEPPIA_TEST_THROWS(validate_expert(ex_m32, 48, 64, 4, 2), std::runtime_error);
+
+        static_assert(can_repack_dense_to_fp8(Storage::bf16));
+        static_assert(can_repack_dense_to_fp8(Storage::f16));
+        static_assert(can_repack_dense_to_fp8(Storage::f32));
+        static_assert(can_repack_dense_to_fp8(Storage::q8_0));
+        static_assert(!can_repack_dense_to_fp8(Storage::q6_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q5_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q4_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q4_0));
+        static_assert(!can_repack_dense_to_fp8(Storage::iq4_xs));
+        static_assert(!can_repack_dense_to_fp8(Storage::fp8_e4m3));
+
+        static_assert(can_repack_dense_to_fp8(DenseFormat::bf16));
+        static_assert(can_repack_dense_to_fp8(DenseFormat::q8_0));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q6_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q5_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q4_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::fp8));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::int4));
     }
 
     });

@@ -14,7 +14,6 @@
 #include "models/common/dflash2.h"
 #include "models/common/suffix.h"
 #include "kernels/dense/dense.h"
-#include "models/inkling2/kernels/draft/shortlist.h"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +31,12 @@
 
 namespace seppia::draft {
 namespace {
+
+constexpr std::size_t k_shortlist_capacity = 65536;
+constexpr uint32_t k_shortlist_ranks[] = {
+#include "models/inkling2/shortlist.inc"
+};
+static_assert(sizeof(k_shortlist_ranks) / sizeof(k_shortlist_ranks[0]) == k_shortlist_capacity);
 
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
@@ -596,7 +601,7 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
     int taken = 0;
     const int target_shortlist = std::min(k_shortlist_rows, vocab_);
     std::vector<uint32_t> custom_ranks;
-    std::span<const uint32_t> ranks = kd::shortlist_ranks();
+    std::span<const uint32_t> ranks = k_shortlist_ranks;
     if (shortlist_path.has_value()) {
         const std::vector<std::byte> raw = os::read_file(*shortlist_path);
         if (raw.empty() || (raw.size() % sizeof(uint32_t)) != 0) {
@@ -1292,7 +1297,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
                      Stream stream) override {
         last_temperature_ = temperature;
         const int32_t safe = sanitize_token_id(anchor_token, placeholder_id_);
-        suffix_.append(token_pos, std::span<const int32_t>(&safe, 1));
+        solo_suffix().append(token_pos, std::span<const int32_t>(&safe, 1));
         Proposal prop = inner_.propose(anchor_token, token_pos, temperature, seed, stream);
         maybe_graft(stream);
         return prop;
@@ -1302,7 +1307,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
                      const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                      float temperature, uint64_t seed, Stream stream) override {
         last_temperature_ = temperature;
-        suffix_.append(first_verified_pos, verified_tokens);
+        solo_suffix().append(first_verified_pos, verified_tokens);
         Proposal prop = inner_.advance(verified_tokens, verified_tokens_dev,
                                        verified_taps_bf16_dev, first_verified_pos, temperature,
                                        seed, stream);
@@ -1350,7 +1355,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
         inner_.finish_overlapped(tokens, committed_rows, stream);
         last_grafted_ = false;
         if (!tokens.empty()) {
-            suffix_.append(first_pos, tokens);
+            solo_suffix().append(first_pos, tokens);
             if (static_cast<int>(tokens.size()) == committed_rows) maybe_graft(stream);
         }
     }
@@ -1377,42 +1382,20 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
 
 }  // namespace
 
-std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Facts& facts,
-                              bool use_cuda_graphs, const std::filesystem::path& model_path,
-                              const SharedWeights* shared_weights, int max_ctx_tokens,
-                              Stream stream) {
-    switch (kind) {
-        case Kind::none:
-            return nullptr;
-        case Kind::dspark:
-            SEPPIA_CHECK(shared_weights != nullptr,
-                         "draft::make: DSpark requires shared target weights");
-            return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
-                                            *shared_weights, max_ctx_tokens, stream);
-        case Kind::dflash2:
-            SEPPIA_CHECK(shared_weights != nullptr,
-                         "draft::make: DFlash2 requires shared target weights");
-            if (dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
-                return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
-                                                    *shared_weights, max_ctx_tokens, stream);
-            }
-            return dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
-                                         *shared_weights, max_ctx_tokens, stream);
-        case Kind::mtp:
-            throw std::invalid_argument("draft::make: mtp requires a model with native MTP weights");
-        case Kind::suffix:
-            return make_suffix_drafter(settings, max_ctx_tokens, stream);
-        case Kind::hybrid:
-            SEPPIA_CHECK(shared_weights != nullptr,
-                         "draft::make: hybrid requires shared target weights");
-            if (dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
-                return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
-                                                    *shared_weights, max_ctx_tokens, stream);
-            }
-            return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
-                                                   *shared_weights, max_ctx_tokens, stream);
+std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
+                                               const gpu::Facts& facts, bool use_cuda_graphs,
+                                               const std::filesystem::path& model_path,
+                                               const SharedWeights& shared_weights,
+                                               int max_ctx_tokens, Stream stream) {
+    if (kind == Kind::dspark) {
+        return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
+                                        shared_weights, max_ctx_tokens, stream);
     }
-    throw std::invalid_argument("draft::make: unknown drafter kind");
+    if (kind == Kind::hybrid) {
+        return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
+                                               shared_weights, max_ctx_tokens, stream);
+    }
+    return nullptr;
 }
 
 }  // namespace seppia::draft

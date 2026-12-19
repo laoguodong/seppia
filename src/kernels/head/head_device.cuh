@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/head/head.h"
 
@@ -90,6 +91,16 @@ __device__ __forceinline__ float transform_logit(float x, float softcap, float i
     if (x == -CUDART_INF_F) return -CUDART_INF_F;
     if (softcap > 0.0f) x = __fmul_rn(tanhf(__fmul_rn(x, inv_softcap)), softcap);
     return __fmul_rn(x, inv_t);
+}
+
+__device__ __forceinline__ unsigned long long fixed_mass(float p) {
+    return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
+}
+
+__device__ __forceinline__ uint32_t min_p_order_key(float zmax, float min_p) {
+    if (min_p <= 0.0f) return 0u;
+    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
+    return float_order_key(min_z);
 }
 
 __device__ __forceinline__ bool better(float value, int index, float best_value, int best_index) {
@@ -214,14 +225,12 @@ __device__ __forceinline__ void fast_argmax(float& v, int& i, FastReduce& r) {
 }
 
 __device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
+    __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence();
-        r.last = atomicAdd(done, 1u) == static_cast<uint32_t>(parts - 1);
+        r.last = (splitk_arrive_last_u32(done, 0, parts) != 0u);
     }
     __syncthreads();
-    if (!r.last) return false;
-    __threadfence();
-    return true;
+    return r.last;
 }
 
 __device__ __forceinline__ float fast_max(float v, FastReduce& r) {

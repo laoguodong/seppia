@@ -1,8 +1,10 @@
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/common/format_predicates.h"
 #include "models/common/registry.h"
+#include "models/common/weight_helpers.h"
 #include "models/qwen4/arch.h"
-#include "models/qwen4/mtp_window.h"
+#include "models/common/mtp_window.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -214,15 +216,43 @@ void test_memory_math_and_profiles() {
 
     const std::size_t kv_bf16 = q4::kv_cache_bytes(kv::Format::bf16, 4096, cfg);
     const std::size_t kv_fp8 = q4::kv_cache_bytes(kv::Format::fp8, 4096, cfg);
+    const std::size_t kv_int8 = q4::kv_cache_bytes(kv::Format::int8, 4096, cfg);
     const std::size_t kv_seal2 = q4::kv_cache_bytes(kv::Format::seal2, 4096, cfg);
     SEPPIA_TEST_EQ(kv_bf16, std::size_t{10} * 4096 * 2 * 256 * 2 * 2);
-    SEPPIA_TEST_EQ(kv_fp8, kv_bf16 / 2);
-    SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8);
-    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::int8) == kv::Format::fp8);
-    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal2) == kv::Format::seal2);
+    SEPPIA_TEST_EQ(kv_fp8, std::size_t{10} * 4096 * 2 * (256 + 256 + 8));
+    SEPPIA_TEST_EQ(kv_int8, std::size_t{10} * 4096 * 2 * (256 + 256 + 32));
+    SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8 && kv_fp8 < kv_int8);
+
+    for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+                           kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        SEPPIA_TEST_CHECK(q4::is_supported_kv_format(fmt));
+        SEPPIA_TEST_CHECK(q4::resolve_kv_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(q4::require_kv_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(q4::kv_cache_bytes(fmt, 4096, cfg) > 0);
+    }
+    for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
+                           kv::Format::tq3}) {
+        SEPPIA_TEST_CHECK(!q4::is_supported_kv_format(fmt));
+        SEPPIA_TEST_CHECK(!q4::resolve_kv_format(fmt).has_value());
+        SEPPIA_TEST_THROWS((void)q4::require_kv_format(fmt), std::invalid_argument);
+        SEPPIA_TEST_EQ(q4::kv_cache_bytes(fmt, 4096, cfg), std::size_t{0});
+    }
 
     const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
     SEPPIA_TEST_EQ(qsa_b, std::size_t{10} * (4 * 128 * sizeof(float) + 16384 * 128));
+    SEPPIA_TEST_EQ(q4::qsa_pool_bytes_per_token(cfg), std::size_t{320});
+    const q4::KvLayerBytes fp8_page = q4::single_layer_kv_bytes(kv::Format::fp8, 16, cfg);
+    SEPPIA_TEST_EQ(fp8_page.k, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(fp8_page.v, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(fp8_page.aux, std::size_t{16} * 2 * 8);
+    SEPPIA_TEST_EQ(fp8_page.pool, std::size_t{4} * 128);
+    SEPPIA_TEST_EQ(std::size_t{10} * fp8_page.sum(), std::size_t{16} * (10400 + 320));
+    const q4::KvLayerBytes i8_page = q4::single_layer_kv_bytes(kv::Format::int8, 16, cfg);
+    SEPPIA_TEST_EQ(i8_page.k, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(i8_page.v, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(i8_page.aux, std::size_t{16} * 2 * 32);
+    SEPPIA_TEST_EQ(i8_page.pool, std::size_t{4} * 128);
+    SEPPIA_TEST_EQ(std::size_t{10} * i8_page.sum(), std::size_t{16} * (10880 + 320));
 
     gpu::Facts f3090{};
     f3090.cc_major = 8;
@@ -502,6 +532,8 @@ void test_ple_direct_io_parity() {
             parallel_ids[i] = static_cast<int32_t>((i * 53u + 11u) % k_total_rows);
         }
         verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, false);
+        std::sort(parallel_ids.begin(), parallel_ids.end());
+        verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, false);
     }
 
     {
@@ -673,7 +705,7 @@ void test_ple_direct_cache_dedup_collision_and_concurrency() {
 }
 
 void test_mtp_window() {
-    using q4::MtpWindow;
+    using models::MtpWindow;
     MtpWindow w{32768, 0};
 
     SEPPIA_TEST_EQ(w.reanchor_for_prompt(0, 2048), 0);
@@ -736,13 +768,13 @@ void test_mtp_window() {
     SEPPIA_TEST_EQ(tiny.remaining_from(200000), 64);
 
     constexpr int k_chunk = 128;
-    const auto probes = q4::mtp_kv_scratch_probe_tokens(k_chunk);
+    const auto probes = models::mtp_kv_scratch_probe_tokens(k_chunk);
     const std::vector<int> widths(probes.begin(), probes.end());
     SEPPIA_TEST_EQ(widths.size(), static_cast<std::size_t>(k_chunk));
     for (int n = 1; n <= k_chunk; ++n) {
         SEPPIA_TEST_EQ(widths[static_cast<std::size_t>(n - 1)], n);
     }
-    SEPPIA_TEST_CHECK(q4::mtp_kv_scratch_probe_tokens(0).empty());
+    SEPPIA_TEST_CHECK(models::mtp_kv_scratch_probe_tokens(0).empty());
     auto fp8_kv_scratch_bytes = [](int m) -> std::size_t {
         const std::size_t k_blas_ws = std::size_t{32} << 20;
         const std::size_t m_pad = static_cast<std::size_t>((m + 15) & ~15);
@@ -1037,6 +1069,312 @@ void test_ple_prefetch_worker_lifecycle() {
     }
 }
 
+void test_ple_params_split_gguf_reads_shard0_metadata() {
+    test::TempDir tmp("seppia_ple_split_gguf");
+    const std::filesystem::path s1 = tmp.child("qwen4-00001-of-00002.gguf");
+    const std::filesystem::path s2 = tmp.child("qwen4-00002-of-00002.gguf");
+
+    const std::array<uint64_t, 3> custom_mults{111111111ULL, 222222222ULL, 333333333ULL};
+    std::array<uint64_t, 16> custom_offs{};
+    std::array<uint64_t, 16> custom_vocs{};
+    for (std::size_t h = 0; h < 16; ++h) {
+        custom_offs[h] = h * 4096ULL;
+        custom_vocs[h] = 4093ULL;
+    }
+
+    auto write_u64_arr = [](test::GgufWriter& w, std::string_view key,
+                            std::span<const uint64_t> vals) {
+        w.kv_header(key, gguf::ValueType::array);
+        w.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint64));
+        w.pod<uint64_t>(static_cast<uint64_t>(vals.size()));
+        for (uint64_t v : vals) w.pod<uint64_t>(v);
+    };
+
+    test::GgufWriter w1;
+    w1.header(1, 6);
+    w1.kv_str("general.architecture", "qwen4exp");
+    w1.kv_u32("split.no", 0);
+    w1.kv_u32("split.count", 2);
+    write_u64_arr(w1, "qwen4exp.ple.layer_multipliers", custom_mults);
+    write_u64_arr(w1, "qwen4exp.ple.head_offsets", custom_offs);
+    write_u64_arr(w1, "qwen4exp.ple.head_vocab_sizes", custom_vocs);
+    const std::array<float, 4> dummy_w{1.0f, 2.0f, 3.0f, 4.0f};
+    w1.add_f32_tensor("token_embd.weight", {4}, dummy_w);
+    w1.emit_tensors();
+    w1.write_to(s1);
+
+    test::GgufWriter w2;
+    w2.header(1, 2);
+    w2.kv_u32("split.no", 1);
+    w2.kv_u32("split.count", 2);
+    w2.add_f32_tensor("per_layer_token_embd.weight", {4}, dummy_w);
+    w2.emit_tensors();
+    w2.write_to(s2);
+
+    const checkpoint::Bundle bundle(s1);
+    ModelConfig cfg{};
+    cfg.vocab_size = 248320;
+    cfg.ple_layer_idx = 1;
+    cfg.ple_embed_dim = 2048;
+    cfg.ple_ngram_size = 3;
+    cfg.ple_heads_per_ngram = 8;
+    const q4::PleParams pp = q4::PleParams::from_bundle(cfg, bundle);
+    for (int i = 0; i < 3; ++i) {
+        SEPPIA_TEST_EQ(pp.multipliers[static_cast<std::size_t>(i)],
+                       custom_mults[static_cast<std::size_t>(i)]);
+    }
+    for (int h = 0; h < 16; ++h) {
+        SEPPIA_TEST_EQ(pp.head_offsets[static_cast<std::size_t>(h)],
+                       static_cast<uint32_t>(custom_offs[static_cast<std::size_t>(h)]));
+        SEPPIA_TEST_EQ(pp.head_vocab_sizes[static_cast<std::size_t>(h)],
+                       static_cast<uint32_t>(custom_vocs[static_cast<std::size_t>(h)]));
+    }
+}
+
+void test_ct_nvfp4_and_storage_u8_guard() {
+    SEPPIA_TEST_CHECK(!model::storage_to_dense(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!model::storage_to_expert(weights::Storage::u8).has_value());
+
+    test::TempDir tmp("seppia_qwen4_ct_nvfp4");
+    const std::filesystem::path sf = tmp.child("model.safetensors");
+    const std::string hdr =
+        R"({"model.layers.0.self_attn.o_proj.weight_packed":{"dtype":"U8","shape":[16,8],"data_offsets":[0,128]},)"
+        R"("model.layers.0.self_attn.o_proj.weight_scale":{"dtype":"F8_E4M3","shape":[16,1],"data_offsets":[128,144]},)"
+        R"("model.layers.0.self_attn.o_proj.weight_global_scale":{"dtype":"F32","shape":[1],"data_offsets":[144,148]}})";
+    std::ofstream out(sf, std::ios::binary);
+    const uint64_t hdr_len = hdr.size();
+    out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    std::vector<uint8_t> payload(148, 0u);
+    const float gs = 4.0f;
+    std::memcpy(payload.data() + 144, &gs, sizeof(gs));
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+    out.close();
+
+    const checkpoint::Bundle bundle(sf);
+    const auto ct = model::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.o_proj");
+    SEPPIA_TEST_CHECK(ct.has_value());
+    SEPPIA_TEST_EQ(ct->weight_packed, "model.layers.0.self_attn.o_proj.weight_packed");
+    SEPPIA_TEST_EQ(ct->weight_scale, "model.layers.0.self_attn.o_proj.weight_scale");
+    SEPPIA_TEST_EQ(ct->weight_global_scale, "model.layers.0.self_attn.o_proj.weight_global_scale");
+    SEPPIA_TEST_CHECK(!model::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj").has_value());
+}
+
+void test_ple_path_override_duplicate_tensor() {
+    test::TempDir tmp("seppia_qwen4_ple_override");
+    const std::filesystem::path base_gguf = tmp.child("qwen4_base.gguf");
+    const std::filesystem::path ple_gguf = tmp.child("qwen4_ple_override.gguf");
+
+    const std::array<float, 4> embed_vals{1.0f, 2.0f, 3.0f, 4.0f};
+    const std::array<float, 4> base_ple_vals{5.0f, 6.0f, 7.0f, 8.0f};
+    const std::array<float, 8> ext_ple_vals{10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f};
+
+    {
+        test::GgufWriter w;
+        w.header(2, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.add_f32_tensor("token_embd.weight", {4}, embed_vals);
+        w.add_f32_tensor("per_layer_token_embd.weight", {4}, base_ple_vals);
+        w.emit_tensors();
+        w.write_to(base_gguf);
+    }
+    {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.add_f32_tensor("per_layer_token_embd.weight", {8}, ext_ple_vals);
+        w.emit_tensors();
+        w.write_to(ple_gguf);
+    }
+
+    const std::array<std::filesystem::path, 1> extras{ple_gguf};
+    SEPPIA_TEST_THROWS(
+        (void)checkpoint::Bundle(base_gguf, extras, checkpoint::BundleOptions{.allow_override = false}),
+        std::runtime_error);
+
+    const checkpoint::Bundle overridden(base_gguf, extras,
+                                        checkpoint::BundleOptions{.allow_override = true});
+    const checkpoint::TensorInfo* ple = overridden.find("per_layer_token_embd.weight");
+    SEPPIA_TEST_CHECK(ple != nullptr);
+    SEPPIA_TEST_EQ(ple->bytes, ext_ple_vals.size() * sizeof(float));
+    SEPPIA_TEST_CHECK(ple->external);
+    const std::vector<float> got_ple = overridden.read_f32("per_layer_token_embd.weight");
+    SEPPIA_TEST_EQ(got_ple.size(), ext_ple_vals.size());
+    for (std::size_t i = 0; i < ext_ple_vals.size(); ++i) {
+        SEPPIA_TEST_EQ(got_ple[i], ext_ple_vals[i]);
+    }
+    SEPPIA_TEST_CHECK(overridden.contains("token_embd.weight"));
+
+    models::DetectedModel det{};
+    det.family = models::ArchFamily::qwen4;
+    det.config = ModelConfig::qwen4_35b_a3b();
+    models::FootprintProbeInput in{};
+    in.model_path = base_gguf;
+    in.config = det.config;
+    in.profile = gpu::pick(gpu::Facts{}, gpu::Preset::auto_pick, {}, det.config);
+    in.ple_path = ple_gguf;
+    const gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ext_ple_vals.size() * sizeof(float));
+}
+
+void test_spilled_moe_decode_routing_sweep() {
+    constexpr int k_exp = q4::k_experts;
+    constexpr int k_tk = q4::k_top_k;
+    for (int live_slots : {0, 19, 40, 64, 120, 191, 192, 255, 256}) {
+        for (int fetch_scratch : {8, 64}) {
+            const bool active = live_slots < k_exp || fetch_scratch > 0;
+            for (int tokens : {1, 8, 16, 20, 24, 32, 48}) {
+                for (bool fast_wide : {false, true}) {
+                    const bool can_s8tc = fast_wide && tokens <= 32;
+                    const bool can_nvfp4 = !fast_wide && tokens <= 32;
+                    const bool use_prefill = q4::should_use_prefill_moe(
+                        false, tokens, can_s8tc, can_nvfp4, active, live_slots, fetch_scratch,
+                        k_exp, k_tk);
+                    if (!use_prefill) {
+                        SEPPIA_TEST_CHECK(!active || live_slots >= k_exp ||
+                                          tokens * k_tk <= live_slots + fetch_scratch);
+                    }
+                    if (live_slots == 19 && fetch_scratch == 64) {
+                        SEPPIA_TEST_EQ(use_prefill, tokens > 8);
+                    }
+                    if (live_slots == k_exp) {
+                        SEPPIA_TEST_EQ(use_prefill, tokens > 32);
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, true, true, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, true, false, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, true, false, true, 19, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, false, true, true, 191, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
+}
+
+void test_qwen4_mtp_window_and_batch_keys() {
+    alignas(16) uint8_t dummy_data[64]{};
+    alignas(16) float dummy_scales[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+    gpu::Facts sm75{};
+    sm75.cc_major = 7;
+    sm75.cc_minor = 5;
+
+    weights::Dense q8_split{};
+    q8_split.data = dummy_data;
+    q8_split.scales = dummy_scales;
+    q8_split.rows = 2048;
+    q8_split.cols = 2048;
+    q8_split.format = weights::DenseFormat::q8_0;
+    q8_split.layout = weights::DenseLayout::row_major;
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm86));
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
+
+    weights::Dense q8_raw = q8_split;
+    q8_raw.scales = nullptr;
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_raw, sm86));
+
+    weights::Dense q8_raw_bad_align = q8_raw;
+    q8_raw_bad_align.data = dummy_data + 2;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_raw_bad_align, sm86));
+
+    weights::Dense q8_bad_align = q8_split;
+    q8_bad_align.data = dummy_data + 1;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_align, sm86));
+
+    weights::Dense q8_bad_cols = q8_split;
+    q8_bad_cols.cols = 288;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_cols, sm86));
+
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q6_k, kernels::GateUpLayout::interleaved, true, 17, 512, 2048));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q3_k, kernels::GateUpLayout::split, true, 64, 512, 256));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q8_0, kernels::GateUpLayout::interleaved, false, 33, 256, 128));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q8_0, kernels::GateUpLayout::nongated, true, 33, 256, 256));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, true));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::interleaved, true, 33, 3072, 4096,
+        true));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096,
+        false));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096, true));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, false));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::interleaved, false, 33, 4096, 1536,
+        false));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 192, true));
+    SEPPIA_TEST_CHECK(kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::interleaved, 64, 2048, 512, 256, 8));
+    SEPPIA_TEST_CHECK(!kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::interleaved, 65, 2048, 512, 256, 8));
+    SEPPIA_TEST_CHECK(!kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::nongated, 32, 2048, 512, 256, 8));
+
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(0), 1);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(1), 1);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(2), 2);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(3), 4);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(4), 4);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(5), 8);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(8), 8);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(9), 12);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(12), 12);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(13), 16);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(16), 16);
+
+    SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 0, 50, 256), std::size_t{768});
+    SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 12, 50, 256), std::size_t{1024});
+
+    models::MtpWindow w{.max_ctx = 64, .pos_base = 100};
+    SEPPIA_TEST_EQ(w.remaining_from(99), 0);
+    SEPPIA_TEST_EQ(w.remaining_from(100), 64);
+    SEPPIA_TEST_EQ(w.remaining_from(160), 4);
+    SEPPIA_TEST_EQ(w.remaining_from(163), 1);
+    SEPPIA_TEST_EQ(w.remaining_from(164), 0);
+
+    const models::MtpGraphKey base{
+        .mode = models::MtpGraphMode::batch_propose,
+        .accepted = 0,
+        .steps = 4,
+        .draft_vocab = 248320,
+        .taps_ptr = nullptr,
+        .exec_slots = 4,
+        .stochastic = false,
+    };
+    models::MtpGraphKey diff_mode = base;
+    diff_mode.mode = models::MtpGraphMode::propose_full;
+    models::MtpGraphKey diff_acc = base;
+    diff_acc.accepted = 2;
+    models::MtpGraphKey diff_steps = base;
+    diff_steps.steps = 3;
+    models::MtpGraphKey diff_vocab = base;
+    diff_vocab.draft_vocab = 16384;
+    models::MtpGraphKey diff_slots = base;
+    diff_slots.exec_slots = 8;
+    models::MtpGraphKey diff_stoch = base;
+    diff_stoch.stochastic = true;
+    SEPPIA_TEST_CHECK(base == base);
+    SEPPIA_TEST_CHECK(!(base == diff_mode));
+    SEPPIA_TEST_CHECK(!(base == diff_acc));
+    SEPPIA_TEST_CHECK(!(base == diff_steps));
+    SEPPIA_TEST_CHECK(!(base == diff_vocab));
+    SEPPIA_TEST_CHECK(!(base == diff_slots));
+    SEPPIA_TEST_CHECK(!(base == diff_stoch));
+}
+
 }  // namespace
 
 int main() {
@@ -1044,6 +1382,7 @@ int main() {
         test_classify_and_detect();
         test_layer_pattern();
         test_ple_hash_parity();
+        test_ple_params_split_gguf_reads_shard0_metadata();
         test_ple_host_table_gather_and_pretouch();
         test_ple_direct_io_parity();
         test_ple_direct_cache_dedup_collision_and_concurrency();
@@ -1051,5 +1390,9 @@ int main() {
         test_ple_prefetch_worker_lifecycle();
         test_memory_math_and_profiles();
         test_mtp_window();
+        test_ct_nvfp4_and_storage_u8_guard();
+        test_ple_path_override_duplicate_tensor();
+        test_spilled_moe_decode_routing_sweep();
+        test_qwen4_mtp_window_and_batch_keys();
     });
 }

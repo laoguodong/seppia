@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -33,7 +34,9 @@ constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
     const std::size_t frac_bytes =
         is_windows ? (total_bytes / 2)
-                   : ((total_bytes / 20) * 9 + ((total_bytes % 20) * 9) / 20);
+                   : (total_bytes > k_os_reserve_bytes
+                          ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
+                          : (total_bytes / 2));
     return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
                                             : frac_bytes;
 }
@@ -86,6 +89,46 @@ constexpr std::optional<Enum> lookup_value(
         if (name == key) return entry;
     }
     return std::nullopt;
+}
+
+enum class PleIoPreference : uint8_t {
+    auto_pick,
+    direct,
+    mmap,
+    ram,
+};
+
+inline constexpr auto k_ple_io_names =
+    std::array<std::pair<std::string_view, PleIoPreference>, 4>{{
+        {"auto", PleIoPreference::auto_pick},
+        {"direct", PleIoPreference::direct},
+        {"mmap", PleIoPreference::mmap},
+        {"ram", PleIoPreference::ram},
+    }};
+
+constexpr std::string_view name_of(PleIoPreference p) noexcept {
+    return lookup_name(k_ple_io_names, p);
+}
+
+enum class SpillMode : uint8_t {
+    auto_pick = 0,
+    hybrid = 1,
+    gpu = 2,
+};
+
+inline constexpr auto k_spill_mode_names =
+    std::array<std::pair<std::string_view, SpillMode>, 3>{{
+        {"auto", SpillMode::auto_pick},
+        {"hybrid", SpillMode::hybrid},
+        {"gpu", SpillMode::gpu},
+    }};
+
+constexpr std::string_view name_of(SpillMode m) noexcept {
+    return lookup_name(k_spill_mode_names, m);
+}
+
+constexpr std::optional<SpillMode> parse_spill_mode(std::string_view s) noexcept {
+    return lookup_value(k_spill_mode_names, s);
 }
 
 }  // namespace seppia

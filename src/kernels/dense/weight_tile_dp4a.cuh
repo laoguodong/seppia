@@ -4,7 +4,9 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/q8_quant.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -21,12 +23,14 @@ namespace seppia::kernels::dense {
 constexpr bool supports_dp4a_format(weights::DenseFormat fmt) noexcept {
     using F = weights::DenseFormat;
     return fmt == F::q8_0 || fmt == F::q2_k || fmt == F::q3_k || fmt == F::q4_k ||
-           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs;
+           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs || fmt == F::q4_1 ||
+           fmt == F::q5_1 || fmt == F::q2_0 || fmt == F::iq1_s || fmt == F::iq1_m ||
+           fmt == F::iq2_xxs || fmt == F::iq2_xs || fmt == F::iq2_s || fmt == F::iq3_xxs ||
+           fmt == F::iq3_s;
 }
 
 template <weights::DenseFormat Fmt>
-inline constexpr bool k_dp4a_needs_sum =
-    (Fmt == weights::DenseFormat::q4_k) || (Fmt == weights::DenseFormat::q5_k);
+inline constexpr bool k_dp4a_needs_sum = weights::dense_spec(Fmt).needs_q8_sum;
 
 namespace detail {
 
@@ -101,24 +105,7 @@ __device__ __forceinline__ void decode_k4_sc_m_u32(int j, uint32_t s0, uint32_t 
 template <bool NeedsSum>
 __device__ __forceinline__ void quantize_f32_warp32(float xf, int32_t* dst_qs, float& dst_d,
                                                     float* dst_s, int lane) {
-    const float amax = warp_reduce_max(fabsf(xf));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
-    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
-    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
-    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
-    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
-    if ((lane & 3) == 0) {
-        dst_qs[lane >> 2] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-    }
-    if constexpr (NeedsSum) {
-        const float qsum = warp_reduce_sum(static_cast<float>(q));
-        if (lane == 0) *dst_s = d * qsum;
-    } else {
-        (void)dst_s;
-    }
-    if (lane == 0) dst_d = d;
+    q8::quantize_f32_warp32<NeedsSum>(xf, dst_qs, dst_d, dst_s, lane);
 }
 
 template <bool NeedsSum>
@@ -205,48 +192,9 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
             acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
     } else if constexpr (Fmt == F::q2_k) {
-        const auto* ptr_u32 = reinterpret_cast<const uint32_t*>(
-            static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockQ2_K));
-        const uint32_t raw =
-            (lane < 21) ? detail::ld_u32_stream<Evict>(ptr_u32 + lane, wpol) : 0u;
-        const uint32_t dm_w = __shfl_sync(0xFFFFFFFFu, raw, 20);
-        const float d = quant_f16_to_f32(static_cast<uint16_t>(dm_w & 0xFFFFu));
-        const float dmin = quant_f16_to_f32(static_cast<uint16_t>(dm_w >> 16));
-        const int half128 = lane >> 4;
-        const int j_pair = (lane >> 3) & 1;
-        const int g = lane & 7;
-        const int j0 = 2 * j_pair;
-        const int j1 = j0 + 1;
-        const int sb0 = 4 * half128 + j0;
-        const int sb1 = sb0 + 1;
-        const uint32_t qs_w = __shfl_sync(0xFFFFFFFFu, raw, 4 + half128 * 8 + g);
-        const int32_t q0 = static_cast<int32_t>((qs_w >> (2 * j0)) & 0x03030303u);
-        const int32_t q1 = static_cast<int32_t>((qs_w >> (2 * j1)) & 0x03030303u);
-        const uint32_t sc_w = __shfl_sync(0xFFFFFFFFu, raw, sb0 >> 1);
-        const int is_hi = g >> 2;
-        const uint32_t sc0 = (sc_w >> (8 * is_hi)) & 0xFFu;
-        const uint32_t sc1 = (sc_w >> (8 * (2 + is_hi))) & 0xFFu;
-        const float ds0 = d * static_cast<float>(sc0 & 0x0Fu);
-        const float dm0 = dmin * static_cast<float>(sc0 >> 4);
-        const float ds1 = d * static_cast<float>(sc1 & 0x0Fu);
-        const float dm1 = dmin * static_cast<float>(sc1 >> 4);
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const std::size_t b0 = static_cast<std::size_t>(m) * nblocks + blk_base + sb0;
-            const std::size_t b1 = static_cast<std::size_t>(m) * nblocks + blk_base + sb1;
-            const int32_t x0 = __ldg(q8_qs + b0 * 8 + g);
-            const int32_t x1 = __ldg(q8_qs + b1 * 8 + g);
-            const int32_t dp0 = __dp4a(q0, x0, 0);
-            const int32_t su0 = __dp4a(0x01010101, x0, 0);
-            const int32_t dp1 = __dp4a(q1, x1, 0);
-            const int32_t su1 = __dp4a(0x01010101, x1, 0);
-            acc[m] = fmaf(__ldg(q8_ds + b0).x,
-                          fmaf(ds0, static_cast<float>(dp0), -dm0 * static_cast<float>(su0)),
-                          acc[m]);
-            acc[m] = fmaf(__ldg(q8_ds + b1).x,
-                          fmaf(ds1, static_cast<float>(dp1), -dm1 * static_cast<float>(su1)),
-                          acc[m]);
-        }
+        qdec::dp4a_256_q2_k<M, Evict>(
+            static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockQ2_K), blk_base, q8_qs,
+            q8_ds, nblocks, wpol, lane, acc);
     } else if constexpr (Fmt == F::q3_k) {
         const uint8_t* ptr =
             static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockQ3_K);
@@ -418,6 +366,42 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
                                       __dp4a(q_lo, __ldg(q8_qs + b * 8 + g), 0));
             acc[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
+    } else if constexpr (Fmt == F::q4_1) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (8u * sizeof(BlockQ4_1));
+        qdec::dp4a_256_q4_1<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::q5_1) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (8u * sizeof(BlockQ5_1));
+        qdec::dp4a_256_q5_1<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::q2_0) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (4u * sizeof(BlockQ2_0));
+        qdec::dp4a_256_q2_0<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq1_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ1_S);
+        qdec::dp4a_256_iq1_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq1_m) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ1_M);
+        qdec::dp4a_256_iq1_m<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_xxs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_XXS);
+        qdec::dp4a_256_iq2_xxs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_xs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_XS);
+        qdec::dp4a_256_iq2_xs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_S);
+        qdec::dp4a_256_iq2_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq3_xxs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ3_XXS);
+        qdec::dp4a_256_iq3_xxs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq3_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ3_S);
+        qdec::dp4a_256_iq3_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
     }
 }
 
@@ -708,10 +692,9 @@ __device__ __forceinline__ void mma_q5k_smem_block_tiled(
                     ? static_cast<uint32_t>(__ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
                     : 0u;
             const uint32_t x1 =
-                (mr < m_rem)
-                    ? static_cast<uint32_t>(
-                          __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
-                    : 0u;
+                (mr < m_rem) ? static_cast<uint32_t>(
+                                   __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, x0, x1);
             const float2 xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb)
@@ -773,14 +756,15 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             const int mr = m_off + rg;
             const int m0 = m_off + 2 * t;
             const int m1 = m0 + 1;
-            const float xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
-            const float xd1 = (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
+            const float xd0 =
+                (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
+            const float xd1 =
+                (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
             {
                 const uint32_t bx =
-                    (mr < m_rem)
-                        ? static_cast<uint32_t>(
-                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
-                        : 0u;
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                                 : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op0, bx, 0u);
                 acc[mt][0] = fmaf(dsa0 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
@@ -790,10 +774,9 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             }
             {
                 const uint32_t bx =
-                    (mr < m_rem)
-                        ? static_cast<uint32_t>(
-                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
-                        : 0u;
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                                 : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op1, bx, 0u);
                 acc[mt][0] = fmaf(dsa1 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
@@ -830,8 +813,18 @@ void dispatch_dp4a_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::q3_k:   fn(std::integral_constant<F, F::q3_k>{}); break;
         case F::q4_k:   fn(std::integral_constant<F, F::q4_k>{}); break;
         case F::q5_k:   fn(std::integral_constant<F, F::q5_k>{}); break;
-        case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
-        case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::q6_k:    fn(std::integral_constant<F, F::q6_k>{}); break;
+        case F::iq4_xs:  fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::q4_1:    fn(std::integral_constant<F, F::q4_1>{}); break;
+        case F::q5_1:    fn(std::integral_constant<F, F::q5_1>{}); break;
+        case F::q2_0:    fn(std::integral_constant<F, F::q2_0>{}); break;
+        case F::iq1_s:   fn(std::integral_constant<F, F::iq1_s>{}); break;
+        case F::iq1_m:   fn(std::integral_constant<F, F::iq1_m>{}); break;
+        case F::iq2_xxs: fn(std::integral_constant<F, F::iq2_xxs>{}); break;
+        case F::iq2_xs:  fn(std::integral_constant<F, F::iq2_xs>{}); break;
+        case F::iq2_s:   fn(std::integral_constant<F, F::iq2_s>{}); break;
+        case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
+        case F::iq3_s:   fn(std::integral_constant<F, F::iq3_s>{}); break;
         default: SEPPIA_CHECK(false, err);
     }
 }

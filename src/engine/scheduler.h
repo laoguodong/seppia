@@ -27,6 +27,7 @@ struct JobBatch {
     std::vector<int32_t> tokens;
     std::vector<TokenLogprob> logprobs;
     std::optional<std::string> failure;
+    int failure_status = 500;
     bool end = false;
 
     bool empty() const noexcept {
@@ -63,6 +64,7 @@ struct JobSnapshot {
     double elapsed_s = 0.0;
     double queue_wait_s = 0.0;
     double tok_s = 0.0;
+    double decode_s = 0.0;
     bool cancel_requested = false;
 };
 
@@ -142,7 +144,7 @@ class Job {
     void record_stats(const GenerateStats& stats);
     void push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
     bool push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
-    void fail(std::string message);
+    void fail(std::string message, int status = 500);
     void finish();
 
     JobBatch drain_locked();
@@ -161,6 +163,7 @@ class Job {
     std::deque<int32_t> tokens_;
     std::deque<TokenLogprob> logprobs_;
     std::optional<std::string> failure_;
+    int failure_status_ = 500;
     std::optional<Clock::time_point> started_at_;
     std::optional<Clock::time_point> first_token_at_;
     std::optional<GenerateStats> stats_;
@@ -172,6 +175,7 @@ struct SchedulerStats {
     int waiting = 0;
     int running = 0;
     int max_queue = 0;
+    std::optional<JobSnapshot> active = std::nullopt;
 };
 
 class Scheduler {

@@ -1,12 +1,16 @@
 #include "core/os.h"
 #include "models/common/registry.h"
 
+#include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
+#include "models/nemochonk/probe.h"
+#include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
 
@@ -57,6 +61,15 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
 
     out.arch_name = resolve_json_arch(root, text);
     const Family* fam = probe_family(out.arch_name);
+    if (fam == nullptr) {
+        for (const Family& cand : families()) {
+            if (cand.matches_json != nullptr && cand.matches_json(view)) {
+                fam = &cand;
+                if (out.arch_name.empty()) out.arch_name = std::string(cand.name);
+                break;
+            }
+        }
+    }
     out.family = fam != nullptr ? fam->id : ArchFamily::unknown;
 
     ModelConfig cfg = (fam != nullptr && fam->default_config != nullptr) ? fam->default_config() : ModelConfig{};
@@ -100,8 +113,9 @@ std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
 
 struct RegistryState {
     std::mutex mu;
-    std::array<RuntimeFactory, 8> factories{};
+    std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::nemochonk));
 
 RegistryState& registry_state() {
     static RegistryState state;
@@ -114,6 +128,7 @@ std::span<const Family> families() noexcept {
     static const Family k_families[] = {
         inkling2::family(),
         qwen4::family(),
+        qwen35::family(),
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",
@@ -138,14 +153,8 @@ std::span<const Family> families() noexcept {
             .parse_json = &standard_transformer_json,
             .parse_gguf = &standard_transformer_gguf,
         },
-        Family{
-            .id = ArchFamily::deepseek,
-            .name = "deepseek",
-            .matches_arch = +[](std::string_view s) noexcept { return s.find("deepseek") != std::string_view::npos; },
-            .default_config = nullptr,
-            .parse_json = &standard_transformer_json,
-            .parse_gguf = &standard_transformer_gguf,
-        },
+        deepseek::family(),
+        nemochonk::family(),
     };
     return k_families;
 }
@@ -189,6 +198,12 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         return out;
     }
 
+    if (const auto params_text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
+        nlohmann::json j = nlohmann::json::parse(*params_text);
+        parse_json_config(j, out);
+        return out;
+    }
+
     if (const Family* def = find_family(ArchFamily::inkling2)) {
         out.family = def->id;
         out.arch_name = std::string(def->name);
@@ -205,7 +220,8 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
         return fam->probe_footprint(eff);
     }
     return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
-                                    eff.vision_path, eff.ple_path);
+                                    eff.vision_path, eff.ple_path, eff.drafter_path,
+                                    eff.has_drafter, eff.use_pruned_unembed);
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
@@ -222,8 +238,9 @@ text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
 void register_factory(ArchFamily family, RuntimeFactory factory) {
     const auto idx = static_cast<std::size_t>(family);
     auto& st = registry_state();
+    SEPPIA_CHECK(idx < st.factories.size(), "models::register_factory: family index out of range");
     std::lock_guard lock(st.mu);
-    if (idx < st.factories.size()) st.factories[idx] = factory;
+    st.factories[idx] = factory;
 }
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {

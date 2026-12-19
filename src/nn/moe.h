@@ -13,9 +13,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace seppia::nn {
+
+using PrefillMissStage = kernels::PrefillMissStage;
 
 constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
                                                 const gpu::Paths& paths = {}) noexcept {
@@ -43,6 +46,7 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
         .experts = cfg.experts,
         .top_k = cfg.top_k,
         .softcap_act = has_softcap,
+        .swiglu_limit = cfg.swiglu_limit,
     };
 }
 
@@ -55,6 +59,9 @@ struct MoE {
     kernels::moe::Shape shape{};
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
     const kernels::moe::ExpertLora* lora = nullptr;
+    RouterScore router_score = RouterScore::sigmoid;
+    float routed_scaling_factor = 1.0f;
+    const float* router_bias_alt = nullptr;
 
     kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;
 
@@ -63,17 +70,36 @@ struct MoE {
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
                 const kernels::moe::Workspace& ws = {}) const;
 
+    bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
+                            const PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;
+
+    void prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
+                        Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
+                        const kernels::moe::Workspace& ws = {},
+                        const kernels::moe::cache::Table* cache = nullptr,
+                        std::optional<RouterScore> score = std::nullopt,
+                        const std::uint8_t* alt_bias_mask = nullptr,
+                        const PrefillMissStage* prefill_miss_stage = nullptr,
+                        std::int32_t* top_idx_out = nullptr) const;
+
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
-                 bool softmax_topk = false) const;
+                 std::optional<RouterScore> score = std::nullopt,
+                 const std::uint8_t* alt_bias_mask = nullptr,
+                 const PrefillMissStage* prefill_miss_stage = nullptr,
+                 std::int32_t* top_idx_out = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,
-                                  bool softmax_topk = false) const {
+                                  std::optional<RouterScore> score = std::nullopt,
+                                  const std::uint8_t* alt_bias_mask = nullptr,
+                                  const PrefillMissStage* prefill_miss_stage = nullptr,
+                                  std::int32_t* top_idx_out = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
-        prefill(c, x, router_logits, out, ws, cache, softmax_topk);
+        prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask, prefill_miss_stage,
+                top_idx_out);
         return out;
     }
 };

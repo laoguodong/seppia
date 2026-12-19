@@ -17,7 +17,7 @@ namespace seppia::kernels {
 
 inline constexpr int k_moe_s8tc_tile_rows = 16;
 inline constexpr int k_moe_s8tc_tile_cols = 256;
-inline constexpr int k_moe_s8tc_max_cols = 4096;
+inline constexpr int k_moe_s8tc_max_cols = 8192;
 inline constexpr std::size_t k_moe_s8tc_block_iq4_xs_bytes = 136;
 inline constexpr std::size_t k_moe_s8tc_block_q4_k_bytes = 144;
 inline constexpr std::size_t k_moe_s8tc_block_q2_k_bytes = 84;
@@ -95,7 +95,7 @@ SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc(ExpertFormat fmt, int rows, int 
 
 SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc_gate_up(ExpertFormat fmt, GateUpLayout gate_up,
                                                         int inter, int hidden) noexcept {
-    if (inter <= 0) return false;
+    if (inter <= 0 || gate_up == GateUpLayout::nongated) return false;
     if (gate_up == GateUpLayout::split && (inter % k_moe_s8tc_tile_rows) != 0) return false;
     return supports_moe_s8tc(fmt, 2 * inter, hidden);
 }

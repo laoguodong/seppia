@@ -18,6 +18,7 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 | **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit (`>= 250` lines, `>= 5` files, or arch/API change). |
 | **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | PR gatekeeper, fail-closed path router, and scorer (`0–10`). |
 | **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | Any `.cu`/`.cuh` kernel edit: Cold-L2 Graph `% SOL`, dual-CUDA `0` hot spills, L2 eviction audit. |
+| **[GEMS_INDIANA_JONES](docs/HOUSE/GEMS_INDIANA_JONES.md)** | Read-only competing-engine & paper gem raids (`basalt`, `perence`, `Strata`, arXiv) + Booby-Trap mapping before Wave/Perf specs. |
 | **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Issue triage, Iron Repro Law, and Class A/B/C/D Anti-Band-Aid fixes. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`ncu`/`compute-sanitizer`, OOM/race/leak audits. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
@@ -50,6 +51,8 @@ Keep the layer dependency DAG strictly acyclic:
 | **CUDA sanitizers (GPU)** | `python3 scripts/check_cuda_sanitizers.py --build build/sm89` (`--filter <regex>`) | Auto-discovers `-L l0` GPU tests via CTest JSON (`memcheck+synccheck+racecheck`; targeted `--filter` for fast loops). |
 | **VRAM / RSS leak gate** | `python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...` | Enforces `0 MiB` VRAM/RSS/FD leak across repeated runs. |
 | **Nsight Systems / Compute** | `./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- ...` / `./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "<rx>" -- ...` | CUDA Graph replay sanity, idle-gap audit, and Tensor Core / stall-bound roofline profiling. |
+| **nsys SQLite budget gate** | `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` | Fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallback kernels, or `> 3%` per-category `ms/rnd` regressions. |
+| **Serve greedy & batch identity** | `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` | ~45s live-server gate: repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-tok long prefill, and `--save-ref`/`--compare-ref` parity. |
 
 ### 1. Static Perf-Lint & Style Scan Rules
 
@@ -60,6 +63,7 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 - Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
 - Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/core/cuda_check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/core/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
 - `pdl_launch(..., enable_pdl)` / `launch_pdl(..., enable_pdl)` where the target `__global__` kernel (including transitive `__device__` helpers) lacks `pdl_wait()` / `pdl_wait_fenced()` (`pdl-missing-wait`).
+- Plain stores to mapped-host / doorbell payloads before `__threadfence_system()` / `st.release.sys` (`sys-release-plain-store`) or `__ldcv`/`__ldcg`/`__ldg` reads inside `.sys`-synchronized kernels (`sys-acquire-weak-load`): use explicit `st.relaxed.sys.global.*` / `ld.relaxed.sys.global.*`.
 - Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp` (`uncached-lt-heuristic`).
 - Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/` (`hot-getenv`).
 - Mutable `__device__` global mailboxes in `src/kernels/` (`static-device-mailbox`). Pass caller-owned `Arena` workspace pointers instead.
@@ -92,6 +96,9 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - `cuda_gpu_kern_sum`: naive or unfused fallback kernels or cooperative-grid stalls climbing into the top 10.
 - `cuda_gpu_mem_time_sum`: large unexpected Host-to-Device or Device-to-Host copy stalls during decode steps.
 - `profile_ncu.sh`: `STALL-BOUND` hot kernels (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`) or low `TC%` where Tensor Cores should dominate.
+- **Mandatory 2-min real-weight smoke before merging Qwen4 / kernel PRs:**
+  1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` (`repeat`, `Solo == C=4`, `Solo-after-C=4`, `~1,500`-tok prefill).
+  2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` (`0` forbidden fallbacks, `0` live graph instantiations/storms, `<= 3%` category delta).
 
 ## Fast Local Build & Host Resource Discipline
 
@@ -102,6 +109,22 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - **Narrow local targets + zero duplicate multi-arch rebuilds:** Build only `--preset sm86` (3090) or `--preset sm89` (4090) with the 1-2 touched library / L0 test targets (`--target test_kernels_*`) during iteration and `BIG_CHIEF_UNSLOP` passes — never re-link full `--target seppia` unless CLI/engine/model wiring changed or running final end-to-end verification. Compile multi-arch spill audits (`sm_86`/`sm_89`/`sm_120a`, `python3 scripts/check_spills.py <build-dir> --strict-hot`) on the fast local 32-core host rather than the 3090 CPU; `BIG_CHIEF_UNSLOP` only recompiles `.cu` files it actually edited. Reserve the 3090 box primarily for GPU execution (`~/.ssh/config` `Host 3090` has `ServerAliveInterval 30` / `ServerAliveCountMax 3`).
 - **Physical host guard (`sfumato-guard`) & zero `/tmp` RAM waste:** Wrap every local build (`sfumato-guard build`) and heavy GPU/RAM run (`sfumato-guard gpu`) in `/home/lurenss/.local/bin/sfumato-guard` (separate `/tmp/sfumato_build.lock` + `/tmp/sfumato_gpu.lock` + atomic `/tmp/sfumato_admit.lock` with peer-aware `MemAvailable` admission, 14 GiB / 38 GiB cgroup cap, 0 swap, live host-RAM watchdog, `NVME_TMP=/mnt/stash4t/tmp`, automatic `CCACHE_BASEDIR` + C/C++/CUDA `ccache` launchers). Never place worktrees, build directories, or `--kv-disk` caches in `/tmp` (`tmpfs` = RAM); use NVMe (`/mnt/stash4t/seppia-wt/` locally; `/media/zuppif/Cancro/inkling-lab/` on 3090 serialized via `flock /tmp/seppia_3090_build.lock` and `flock /tmp/seppia_3090_gpu.lock`).
 - **Targeted `compute-sanitizer` only:** Run `--tool racecheck` or `--tool synccheck` only on focused L0 kernel tests (`test_kernels_*`, `test_models_lora_fold`) — never full multi-block lifecycle tests. Use `--tool memcheck` for lifecycle tests.
+
+## How We Work
+
+Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that matches your task:
+
+- **Every change:** Run `premerge_gate.py --mode lint` and `cpu-tests` (plus targeted L0 tests and `check_spills.py --strict-hot` if you touched `.cu`/`.cuh`).
+- **Bugfix:** Follow `THE_ISSUE_SURGEON` — reproduce the failure first, fix the root cause (no band-aids), and prove it passes after (plus ASan, `5×` TSan, and `check_serve_identity.py` for model/server bugs).
+- **Model or kernel optimization:**
+  - **Before coding:** Profile (`nsys`/`ncu`) and benchmark quality+speed with [`truetok`](https://github.com/chenwainuo/truetok) (`--tier core`) — or reuse the latest saved `main` baseline if nothing changed since it was recorded.
+  - **While profiling:** Whenever `nsys`/`ncu` flags a hot kernel `< 30%` SOL or `> 10%` of step time, inspect its dispatch path (`src/nn/`, `src/kernels/`) and fix the cliff immediately.
+  - **After coding:** Prove **faster speed + zero quality drop** (`validate --compare-logits`, `truetok --tier core`, `0` hot spills on CUDA `12.8` & `13.4`, `0 MiB` VRAM/RSS leak) on **every real target GPU** (never validate `sm_120`/`sm_120a` PDL or Tensor Core edits only on `sm_89`). Escalate from local GPUs first (`sm_86` RTX 3090 / `sm_89` RTX 4090) → cloud Blackwell (`sm_120` RTX 5090) → `sm_120a` 96 GB (RTX PRO 6000) for full-VRAM / prod runs, testing the popular quants users actually run for each VRAM tier (for example, on 24 GB cards usually the most popular 4-bit GGUF/Unsloth quants; on 32–96 GB Blackwell usually official `FP8`/`MXFP4`/`NVFP4`).
+- **Large feature, new model, or multi-file wave (`>= 250` LOC or `>= 5` files):**
+  - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
+  - **Before merging (MANDATORY final gate):** Run `BIG_CHIEF_UNSLOP` (`>= 9.0/10`) **LAST on the final SHA** — strictly after all live GPU tests and integration fixes (`Build → Live GPU tests & fixes → FINAL BIG_CHIEF_UNSLOP → Open PR / CI → Merge`). Any commit pushed after `BIG_CHIEF_UNSLOP` invalidates sign-off and requires a re-audit.
+  - **New model or production launch:** Run `THE_SEGFAULT_BUTCHER` live torture tests (concurrency, aborts, bad inputs, leaks) before shipping.
+- **Every PR:** Save the new benchmark receipt in your local bench ledger (`INDEX.md`) so future passes reuse it as `BEFORE`, and put simple **BEFORE → AFTER** headline numbers right at the top of the PR description.
 
 ## Pre-Code and Test Discipline
 

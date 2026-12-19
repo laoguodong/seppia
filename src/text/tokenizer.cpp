@@ -30,6 +30,8 @@ constexpr std::string_view k_qwen2_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_cjk_num_stage0_pattern = "\\p{N}{1,3}";
+
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
@@ -42,36 +44,72 @@ bool has_type(const Json& v, const char* name) {
     return v.is_object() && v.contains("type") && v["type"] == name;
 }
 
-Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
-    require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
-    const Json& pre = root.at("pre_tokenizer");
-    require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
-                pre["pretokenizers"].size() == 2,
-            "pre_tokenizer");
-    const Json& split = pre["pretokenizers"][0];
-    const Json& bytes = pre["pretokenizers"][1];
-    require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-                split.value("behavior", std::string{}) == "Isolated" && split.value("invert", Json(false)) == false,
-            "pre_tokenizer.Split");
-    const std::string regex = split["pattern"].value("Regex", std::string{});
-    Tokenizer::SplitRule rule = Tokenizer::SplitRule::gpt4_o200k;
-    if (regex == k_qwen2_split_pattern) {
-        rule = Tokenizer::SplitRule::qwen2;
-    } else {
-        require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
+struct PipelineSpec {
+    Tokenizer::SplitRule split_rule = Tokenizer::SplitRule::gpt4_o200k;
+    bool nfc_normalize = false;
+    bool ignore_merges = true;
+};
+
+PipelineSpec validate_pipeline(const Json& root, const Json& model) {
+    PipelineSpec spec{};
+    if (root.contains("normalizer") && !root["normalizer"].is_null()) {
+        require(has_type(root["normalizer"], "NFC"), "normalizer (expected none or NFC)");
+        spec.nfc_normalize = true;
     }
+    const Json& pre = root.at("pre_tokenizer");
+    require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array(),
+            "pre_tokenizer");
+    const auto& pts = pre["pretokenizers"];
+    Tokenizer::SplitRule rule = Tokenizer::SplitRule::gpt4_o200k;
+    std::size_t bytes_idx = 1;
+    if (pts.size() == 2) {
+        const Json& split = pts[0];
+        require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
+                    split.value("behavior", std::string{}) == "Isolated" &&
+                    split.value("invert", Json(false)) == false,
+                "pre_tokenizer.Split");
+        const std::string regex = split["pattern"].value("Regex", std::string{});
+        if (regex == k_qwen2_split_pattern) {
+            rule = Tokenizer::SplitRule::qwen2;
+        } else {
+            require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
+        }
+    } else if (pts.size() == 4) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const Json& split = pts[i];
+            require(has_type(split, "Split") && split.contains("pattern") &&
+                        split["pattern"].is_object() &&
+                        split.value("behavior", std::string{}) == "Isolated" &&
+                        split.value("invert", Json(false)) == false &&
+                        split["pattern"].contains("Regex") && split["pattern"]["Regex"].is_string(),
+                    "pre_tokenizer.Split");
+        }
+        const std::string regex0 = pts[0]["pattern"].value("Regex", std::string{});
+        require(regex0 == k_cjk_num_stage0_pattern, "pre_tokenizer.Split");
+        rule = Tokenizer::SplitRule::cjk_numeric_v1;
+        bytes_idx = 3;
+    } else {
+        require(false, "pre_tokenizer");
+    }
+    const Json& bytes = pts[bytes_idx];
     require(has_type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
                 bytes.value("use_regex", Json(true)) == false,
             "pre_tokenizer.ByteLevel");
     require(has_type(root.at("decoder"), "ByteLevel"), "decoder");
     require(has_type(model, "BPE"), "model.type");
-    require(model.value("ignore_merges", Json(false)) == true, "model.ignore_merges (expected true)");
+    if (model.contains("ignore_merges") && !model["ignore_merges"].is_null()) {
+        require(model["ignore_merges"].is_boolean(), "model.ignore_merges");
+        spec.ignore_merges = model["ignore_merges"].get<bool>();
+    } else {
+        spec.ignore_merges = false;
+    }
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
     require(!model.contains("dropout") || model["dropout"].is_null(), "model.dropout");
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    return rule;
+    spec.split_rule = rule;
+    return spec;
 }
 
 std::array<std::int32_t, 256> byte_to_codepoint() noexcept {
@@ -129,8 +167,22 @@ enum : std::uint16_t {
     k_crlf = 256,
     k_blank = 512,
     k_slash = 1024,
+    k_punct_sym = 2048,
+    k_ascii_punct = 4096,
+    k_ascii_alpha = 8192,
+    k_cjk_kana = 16384,
 };
 constexpr std::uint16_t k_letter = k_lu | k_ll | k_lt | k_lm | k_lo;
+
+bool is_cjk_or_kana(std::int32_t cp) noexcept {
+    return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) ||
+           (cp >= 0x30A0 && cp <= 0x30FF);
+}
+
+bool is_ascii_punct(std::int32_t cp) noexcept {
+    return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
+           (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+}
 
 std::uint16_t classify(std::int32_t cp) noexcept {
     std::uint16_t m = 0;
@@ -146,12 +198,26 @@ std::uint16_t classify(std::int32_t cp) noexcept {
         case UTF8PROC_CATEGORY_ND:
         case UTF8PROC_CATEGORY_NL:
         case UTF8PROC_CATEGORY_NO: m |= k_n; break;
+        case UTF8PROC_CATEGORY_PC:
+        case UTF8PROC_CATEGORY_PD:
+        case UTF8PROC_CATEGORY_PS:
+        case UTF8PROC_CATEGORY_PE:
+        case UTF8PROC_CATEGORY_PI:
+        case UTF8PROC_CATEGORY_PF:
+        case UTF8PROC_CATEGORY_PO:
+        case UTF8PROC_CATEGORY_SM:
+        case UTF8PROC_CATEGORY_SC:
+        case UTF8PROC_CATEGORY_SK:
+        case UTF8PROC_CATEGORY_SO: m |= k_punct_sym; break;
         default: break;
     }
     if (uni::is_regex_space(cp)) m |= k_space;
     if (cp == '\r' || cp == '\n') m |= k_crlf;
     if (cp == ' ') m |= k_blank;
     if (cp == '/') m |= k_slash;
+    if (is_ascii_punct(cp)) m |= k_ascii_punct;
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) m |= k_ascii_alpha;
+    if (is_cjk_or_kana(cp)) m |= k_cjk_kana;
     return m;
 }
 
@@ -167,6 +233,11 @@ bool c_symbol_no_mark(std::uint16_t m) noexcept { return !(m & (k_space | k_lett
 bool c_crlf_slash(std::uint16_t m) noexcept { return (m & (k_crlf | k_slash)) != 0; }
 bool c_crlf(std::uint16_t m) noexcept { return (m & k_crlf) != 0; }
 bool c_space(std::uint16_t m) noexcept { return (m & k_space) != 0; }
+bool c_punct_sym(std::uint16_t m) noexcept { return (m & k_punct_sym) != 0; }
+bool c_ascii_punct(std::uint16_t m) noexcept { return (m & k_ascii_punct) != 0; }
+bool c_ascii_alpha(std::uint16_t m) noexcept { return (m & k_ascii_alpha) != 0; }
+bool c_cjk_kana(std::uint16_t m) noexcept { return (m & k_cjk_kana) != 0; }
+bool c_non_crlf_l_p_s(std::uint16_t m) noexcept { return !(m & (k_crlf | k_letter | k_punct_sym)); }
 
 struct Element {
     ClassPred pred;
@@ -213,6 +284,43 @@ std::size_t contraction(const TextView& t, std::size_t pos) noexcept {
     return pos;
 }
 
+bool match_elements_bounded(const TextView& t, std::span<const Element> elems, std::size_t pos,
+                            std::size_t limit, bool not_followed_by_nonspace,
+                            std::size_t& end) noexcept {
+    if (elems.empty()) {
+        if (not_followed_by_nonspace && pos < limit && !c_space(t.cls[pos])) return false;
+        end = pos;
+        return true;
+    }
+    const Element& e = elems.front();
+    std::size_t n = 0;
+    while (n < e.max && pos + n < limit && e.pred(t.cls[pos + n])) ++n;
+    if (n < e.min) return false;
+    for (std::size_t k = n + 1; k-- > e.min;) {
+        if (match_elements_bounded(t, elems.subspan(1), pos + k, limit, not_followed_by_nonspace,
+                                   end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t cjk_stage3_end(const TextView& t, std::size_t pos, std::size_t limit) noexcept {
+    static constexpr Element k_p1[] = {{c_ascii_punct, 1, 1}, {c_ascii_alpha, 1, k_many}};
+    static constexpr Element k_p2[] = {{c_non_crlf_l_p_s, 0, 1}, {c_letter_mark, 1, k_many}};
+    static constexpr Element k_p3[] = {{c_blank, 0, 1}, {c_punct_sym, 1, k_many}, {c_crlf, 0, k_many}};
+    static constexpr Element k_p4[] = {{c_space, 0, k_many}, {c_crlf, 1, k_many}};
+    static constexpr Element k_p5[] = {{c_space, 1, k_many}};
+    std::size_t end = pos;
+    if (match_elements_bounded(t, k_p1, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p2, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p3, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p4, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p5, pos, limit, true, end)) return end;
+    if (match_elements_bounded(t, k_p5, pos, limit, false, end)) return end;
+    return pos + 1;
+}
+
 std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule rule) noexcept {
     static constexpr Element k_a5[] = {{c_space, 0, k_many}, {c_crlf, 1, k_many}};
     static constexpr Element k_a6[] = {{c_space, 1, k_many}};
@@ -226,6 +334,19 @@ std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule r
         if (match_elements(t, k_q1, pos, false, end)) return end;
         if (match_elements(t, k_q2, pos, false, end)) return end;
         if (match_elements(t, k_q3, pos, false, end)) return end;
+    } else if (rule == Tokenizer::SplitRule::tekken_v15) {
+        static constexpr Element k_t1[] = {{c_prefix, 0, 1}, {c_upper, 0, k_many}, {c_lower, 1, k_many}};
+        static constexpr Element k_t2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
+        static constexpr Element k_t4[] = {{c_blank, 0, 1}, {c_symbol, 1, k_many}, {c_crlf_slash, 0, k_many}};
+        if (match_elements(t, k_t1, pos, false, end)) return end;
+        if (match_elements(t, k_t2, pos, false, end)) return end;
+        if (c_number(t.cls[pos])) {
+            std::size_t run = pos + 1;
+            while (run < t.cls.size() && c_number(t.cls[run])) ++run;
+            const std::size_t rem = (run - pos) % 3u;
+            return pos + (rem == 0u ? 3u : rem);
+        }
+        if (match_elements(t, k_t4, pos, false, end)) return end;
     } else {
         static constexpr Element k_a1[] = {{c_prefix, 0, 1}, {c_upper, 0, k_many}, {c_lower, 1, k_many}};
         static constexpr Element k_a2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
@@ -425,6 +546,9 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     if (const auto tok_json = checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
         return from_json(*tok_json);
     }
+    if (const auto tekken = checkpoint::read_optional_meta_text(resolved, "tekken.json")) {
+        return from_tekken(*tekken);
+    }
     if (const auto tiktoken = checkpoint::read_optional_meta_text(resolved, "tiktoken.model")) {
         const std::string cfg =
             checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
@@ -433,6 +557,123 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     const std::filesystem::path dir =
         std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
     return from_json(os::read_text(dir / "tokenizer.json"));
+}
+
+Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
+    const Json root = Json::parse(tekken_json);
+    if (!root.is_object() || !root.contains("config") || !root["config"].is_object() ||
+        !root.contains("vocab") || !root["vocab"].is_array()) {
+        throw std::invalid_argument("tekken.json: missing config or vocab");
+    }
+    const Json& cfg = root["config"];
+    const std::int32_t num_special = cfg.value("default_num_special_tokens", 1000);
+    if (num_special < 0 || num_special > k_max_tiktoken_id) {
+        throw std::invalid_argument("tekken.json: invalid default_num_special_tokens");
+    }
+    const Json& vocab = root["vocab"];
+    if (vocab.empty()) throw std::invalid_argument("tekken.json: empty vocab");
+
+    std::int32_t max_id = num_special - 1;
+    if (cfg.contains("num_vocab_tokens") && cfg["num_vocab_tokens"].is_number_integer()) {
+        const auto nvt = cfg["num_vocab_tokens"].get<std::int64_t>();
+        if (nvt <= 0 || nvt > k_max_tiktoken_id) {
+            throw std::invalid_argument("tekken.json: invalid num_vocab_tokens");
+        }
+        max_id = std::max(max_id, static_cast<std::int32_t>(nvt - 1));
+    }
+
+    std::vector<std::pair<std::int32_t, std::string>> vocab_entries;
+    vocab_entries.reserve(vocab.size());
+    for (const Json& item : vocab) {
+        if (!item.is_object() || !item.contains("rank") || !item["rank"].is_number_integer() ||
+            !item.contains("token_bytes") || !item["token_bytes"].is_string()) {
+            throw std::invalid_argument("tekken.json: malformed vocab entry");
+        }
+        const auto rank = item["rank"].get<std::int64_t>();
+        if (rank < 0 || rank > k_max_tiktoken_id - num_special) {
+            throw std::invalid_argument("tekken.json: invalid vocab rank");
+        }
+        const auto id = static_cast<std::int32_t>(rank + num_special);
+        std::string bytes = decode_base64_bytes(item["token_bytes"].get_ref<const std::string&>());
+        max_id = std::max(max_id, id);
+        vocab_entries.emplace_back(id, std::move(bytes));
+    }
+
+    std::vector<AddedToken> parsed_specials;
+    if (root.contains("special_tokens")) {
+        if (!root["special_tokens"].is_array()) {
+            throw std::invalid_argument("tekken.json: special_tokens must be an array");
+        }
+        for (const Json& item : root["special_tokens"]) {
+            if (!item.is_object() || !item.contains("rank") || !item["rank"].is_number_integer() ||
+                !item.contains("token_str") || !item["token_str"].is_string()) {
+                throw std::invalid_argument("tekken.json: malformed special_tokens entry");
+            }
+            const auto rank = item["rank"].get<std::int64_t>();
+            if (rank < 0 || rank >= num_special) {
+                throw std::invalid_argument("tekken.json: special token rank out of range");
+            }
+            AddedToken t;
+            t.id = static_cast<std::int32_t>(rank);
+            t.content = item["token_str"].get<std::string>();
+            t.special = item.value("is_control", true);
+            if (t.content.empty()) continue;
+            parsed_specials.push_back(std::move(t));
+        }
+    }
+
+    const auto size = static_cast<std::size_t>(max_id + 1);
+    Tokenizer tok;
+    tok.rank_bpe_ = true;
+    tok.split_rule_ = SplitRule::tekken_v15;
+    tok.pre_tokenizer_ = "tekken";
+    tok.token_bytes_.assign(size, {});
+    tok.special_.assign(size, false);
+    tok.added_.assign(size, false);
+    for (std::int32_t id = 0; id < num_special && static_cast<std::size_t>(id) < size; ++id) {
+        tok.special_[static_cast<std::size_t>(id)] = true;
+    }
+
+    std::vector<bool> present(size, false);
+    tok.vocab_by_bytes_.reserve(vocab_entries.size());
+    std::array<bool, 256> seen_byte{};
+
+    for (auto& [id, bytes] : vocab_entries) {
+        const auto idx = static_cast<std::size_t>(id);
+        if (present[idx]) throw std::invalid_argument("tekken.json: duplicate vocab rank");
+        present[idx] = true;
+        if (bytes.size() == 1) {
+            const auto b = static_cast<unsigned char>(bytes[0]);
+            tok.byte_ids_[b] = id;
+            seen_byte[b] = true;
+        }
+        if (!tok.vocab_by_bytes_.emplace(bytes, id).second) {
+            throw std::invalid_argument("tekken.json: duplicate vocab bytes");
+        }
+        tok.token_bytes_[idx] = std::move(bytes);
+    }
+    for (int b = 0; b < 256; ++b) {
+        if (!seen_byte[static_cast<std::size_t>(b)]) {
+            throw std::invalid_argument("tekken.json: byte token missing");
+        }
+    }
+
+    for (AddedToken& t : parsed_specials) {
+        const auto idx = static_cast<std::size_t>(t.id);
+        if (present[idx]) throw std::invalid_argument("tekken.json: duplicate special token rank");
+        present[idx] = true;
+        tok.token_bytes_[idx] = t.content;
+        tok.special_[idx] = t.special;
+        tok.added_[idx] = true;
+        tok.added_by_content_.emplace(t.content, t.id);
+        tok.max_added_bytes_ = std::max(tok.max_added_bytes_, t.content.size());
+        tok.added_tokens_.push_back(std::move(t));
+    }
+    tok.finalize_added_candidates();
+
+    if (const auto bos = tok.token_id("<s>")) tok.bos_id_ = *bos;
+    if (const auto eos = tok.token_id("</s>")) tok.eos_id_ = *eos;
+    return tok;
 }
 
 Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
@@ -545,13 +786,15 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     const Json root = Json::parse(tokenizer_json);
     const Json& model = root.at("model");
-    const SplitRule rule = validate_pipeline(root, model);
+    const PipelineSpec spec = validate_pipeline(root, model);
 
     const auto b2c = byte_to_codepoint();
     const auto byte_decoder = build_byte_decoder(b2c);
 
     Tokenizer tok;
-    tok.split_rule_ = rule;
+    tok.split_rule_ = spec.split_rule;
+    tok.nfc_normalize_ = spec.nfc_normalize;
+    tok.ignore_merges_ = spec.ignore_merges;
     const Json& vocab = model.at("vocab");
     StringIdMap by_symbol;
     by_symbol.reserve(vocab.size());
@@ -642,6 +885,10 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
         tok.pre_tokenizer_ = std::string(*pre);
         if (pre->starts_with("qwen")) {
             tok.split_rule_ = SplitRule::qwen2;
+        } else if (*pre == "joyai-llm") {
+            tok.split_rule_ = SplitRule::cjk_numeric_v1;
+        } else if (*pre == "tekken" || pre->starts_with("tekken-")) {
+            tok.split_rule_ = SplitRule::tekken_v15;
         }
     }
 
@@ -711,9 +958,11 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
 }
 
 void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) const {
-    if (const auto it = vocab_by_bytes_.find(piece); it != vocab_by_bytes_.end()) {
-        ids.push_back(it->second);
-        return;
+    if (ignore_merges_ || piece.size() == 1) {
+        if (const auto it = vocab_by_bytes_.find(piece); it != vocab_by_bytes_.end()) {
+            ids.push_back(it->second);
+            return;
+        }
     }
     std::vector<BpeNode> nodes(piece.size());
     for (std::size_t i = 0; i < piece.size(); ++i) {
@@ -778,6 +1027,42 @@ void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) 
 
 void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const {
     if (text.empty()) return;
+    if (split_rule_ == SplitRule::tekken_v15 && !uni::is_valid_utf8(text)) {
+        std::size_t off = 0;
+        while (off < text.size()) {
+            std::size_t valid_end = off;
+            while (valid_end < text.size()) {
+                utf8proc_int32_t cp = 0;
+                const utf8proc_ssize_t len = utf8proc_iterate(
+                    reinterpret_cast<const utf8proc_uint8_t*>(text.data() + valid_end),
+                    static_cast<utf8proc_ssize_t>(text.size() - valid_end), &cp);
+                if (len <= 0) break;
+                valid_end += static_cast<std::size_t>(len);
+            }
+            if (valid_end > off) {
+                encode_ordinary(text.substr(off, valid_end - off), ids);
+                off = valid_end;
+            } else {
+                ids.push_back(byte_ids_[static_cast<unsigned char>(text[off])]);
+                ++off;
+            }
+        }
+        return;
+    }
+    std::string normalized;
+    if (nfc_normalize_) {
+        bool has_non_ascii = false;
+        for (unsigned char ch : text) {
+            if (ch >= 0x80u) {
+                has_non_ascii = true;
+                break;
+            }
+        }
+        if (has_non_ascii) {
+            normalized = uni::normalize_nfc(text);
+            text = normalized;
+        }
+    }
     const auto spans = uni::utf8_codepoints(text, "Tokenizer::encode input");
     std::vector<std::int32_t> cps(spans.size());
     std::vector<std::uint16_t> cls(spans.size());
@@ -786,11 +1071,52 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
         cls[i] = classify(spans[i].value);
     }
     const TextView t{cps, cls};
+    auto emit_span = [&](std::size_t p_begin, std::size_t p_end) {
+        if (p_begin >= p_end) return;
+        const std::size_t b = spans[p_begin].offset;
+        const std::size_t e = p_end < spans.size() ? spans[p_end].offset : text.size();
+        encode_piece(text.substr(b, e - b), ids);
+    };
+    if (split_rule_ == SplitRule::cjk_numeric_v1) {
+        auto run_stage2_3 = [&](std::size_t seg_begin, std::size_t seg_end) {
+            std::size_t cur = seg_begin;
+            while (cur < seg_end) {
+                if (c_cjk_kana(cls[cur])) {
+                    std::size_t end = cur + 1;
+                    while (end < seg_end && c_cjk_kana(cls[end])) ++end;
+                    emit_span(cur, end);
+                    cur = end;
+                    continue;
+                }
+                std::size_t gap_end = cur + 1;
+                while (gap_end < seg_end && !c_cjk_kana(cls[gap_end])) ++gap_end;
+                for (std::size_t p = cur; p < gap_end;) {
+                    const std::size_t next = cjk_stage3_end(t, p, gap_end);
+                    emit_span(p, next);
+                    p = next;
+                }
+                cur = gap_end;
+            }
+        };
+        std::size_t pos = 0;
+        while (pos < cps.size()) {
+            if (c_number(cls[pos])) {
+                std::size_t end = pos + 1;
+                while (end < cps.size() && end - pos < 3 && c_number(cls[end])) ++end;
+                emit_span(pos, end);
+                pos = end;
+                continue;
+            }
+            std::size_t gap_end = pos + 1;
+            while (gap_end < cps.size() && !c_number(cls[gap_end])) ++gap_end;
+            run_stage2_3(pos, gap_end);
+            pos = gap_end;
+        }
+        return;
+    }
     for (std::size_t pos = 0; pos < cps.size();) {
         const std::size_t end = piece_end(t, pos, split_rule_);
-        const std::size_t b = spans[pos].offset;
-        const std::size_t e = end < spans.size() ? spans[end].offset : text.size();
-        encode_piece(text.substr(b, e - b), ids);
+        emit_span(pos, end);
         pos = end;
     }
 }

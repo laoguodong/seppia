@@ -1,6 +1,6 @@
 #include "core/gguf.h"
 #include "gguf_writer.h"
-#include "models/inkling2/prompt_format.h"
+#include "models/inkling2/prompt.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
@@ -428,6 +428,20 @@ int main() {
             SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken("A 0\n"), std::invalid_argument);
             SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken(model_txt + b64("He") + " 999\n"),
                                std::invalid_argument);
+        }
+        {
+            Json nfc_root = Json::parse(q4_sv.hf_json);
+            nfc_root["normalizer"] = {{"type", "NFC"}};
+            nfc_root["model"]["ignore_merges"] = false;
+            const Tokenizer nfc_tok = Tokenizer::from_json(nfc_root.dump());
+            const std::string nfd_cafe = "cafe\xcc\x81";
+            const std::string nfc_cafe = "caf\xc3\xa9";
+            SEPPIA_TEST_EQ(nfc_tok.encode(nfd_cafe, false), nfc_tok.encode(nfc_cafe, false));
+            SEPPIA_TEST_EQ(nfc_tok.decode(nfc_tok.encode(nfd_cafe, false)), nfc_cafe);
+
+            Json bad_norm = nfc_root;
+            bad_norm["normalizer"] = {{"type", "NFD"}};
+            SEPPIA_TEST_THROWS(Tokenizer::from_json(bad_norm.dump()), std::invalid_argument);
         }
     });
 }

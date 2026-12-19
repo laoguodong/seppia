@@ -23,15 +23,15 @@ Every generation request writes one structured summary line to `stderr`:
 
 | Field | Meaning |
 |---|---|
-| `decode_graph`, `spec_graph` | CUDA Graph replay gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
-| `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
+| `decode_graph`, `spec_graph`, `mega_graph`, `wide_suffix`, `batch_tree` | CUDA Graph / speculative fast-path gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
+| `l2_hints`, `l2_persist`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Hardware fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
 | `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |
 | `vram` | Live GPU VRAM usage over total device VRAM (`vram=X.XX/Y.YYGiB`, omitted when total is unavailable). |
 
-Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why.
+Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why. Pass `--strict-fastpath` (or `SEPPIA_STRICT_FASTPATH=1`) to fail fast with a `std::runtime_error` on any `[seppia:perf:warn]`.
 
 ### Adding a New Fallback Hook
 
@@ -74,6 +74,12 @@ python3 scripts/perf_lint.py --report
 - `layer-include-leak`: upward `#include` violations across `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, and `src/models/common/` (excluding `src/models/common/registry.cpp`).
 - `model-leak-identifier`: model-specific predicates (`is_inkling*`, `is_qwen*`, `has_dspark*`, etc.) or hardcoded family identifiers/special-token names leaked into `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, or `src/models/common/`.
 - `msvc-nested-lambda-capture`: nested generic-lambda `constexpr` captures in host code that fail on Windows MSVC / CUDA 12.8.
+- `host-embed-skip-trymap`: model `load*.cpp` pinning host embeddings (`try_pin` + `embed_on_host`) without trying UVA `cuda::try_map()` first.
+- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files (`forward`, `batch`, `spec`, `mtp`, `mtp_slots`, `decode`, `prefill`) copying from a local stack scalar, `const T&` host param, `std::array`, or `std::vector` instead of a persistent pinned/mapped host buffer.
+- `hot-device-buffer-alloc`: sized `cuda::DeviceBuffer(...)` construction inside hot model execution functions (hidden synchronous `cudaMalloc`/`cudaFree`).
+- `dead-l2-persist-member`: `L2PersistPartition` member declared in a model family header that is never constructed or applied via `apply_l2_access_window()`.
+- `silent-graph-disable`: silent `graphs_enabled_ = false`, `solo_drafter_mega`/`use_mega = false`, or hardcoded `supports_device_drafts = false` without `perf::state()` reason telemetry.
+- `paged-runtime-missing-copy-kv-pages`: paged `ModelRuntime` overriding `set_slot_pages()` without overriding `copy_kv_pages()`.
 
 ### Zero-Pragma Cold-Path Helpers
 
@@ -109,6 +115,18 @@ scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_bench -- \
 4. **`cuda_api_sum`** — Host-side CUDA runtime API call counts and durations (`cudaGraphLaunch`, `cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaStreamSynchronize`, `cudaDeviceSynchronize`).
 5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
 6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles visually.
+
+### Automated 2-Min Real-Weight Smoke (`check_nsys_budget.py` & `check_serve_identity.py`)
+
+Mandatory before merging Qwen4 or kernel PRs:
+1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` — verifies repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-token prefill, and optional `--save-ref`/`--compare-ref` parity (~45s on 3090).
+2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 3%` per-category `ms/rnd` regressions.
+
+### Hard Kernel Concurrency & Arch Invariants
+
+- Never share process-global mutable scratch (e.g. `q8_scratch_for_current_device()`) across concurrent CUDA streams (`main_stream` vs `aux_stream`/`bg_stream`).
+- Never compute worklist slot indices via `atomicAdd` independently across multiple CTAs (single-CTA worklist or deterministic rank only).
+- Gate `ld.relaxed.gpu.global` (`pdl_load_gpu_relaxed_*`) strictly on `__CUDA_ARCH__ >= 900` — never emit `LDG.E.STRONG.GPU` L1-bypassing loads on `sm_86`/`sm_89` inside inner MMA loops.
 
 ---
 

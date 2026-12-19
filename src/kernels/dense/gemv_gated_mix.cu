@@ -30,13 +30,12 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
         const std::size_t xn_off =
             (static_cast<std::size_t>(pm) * groups + g) * group_dim + d;
         const float x_val = __bfloat162float(xn[xn_off]);
-        xs_partial[((static_cast<std::size_t>(bx) * groups + g) * M + pm) * 32 + pr] =
-            make_float2(x_val, sig);
+        __stcg(&xs_partial[((static_cast<std::size_t>(bx) * groups + g) * M + pm) * 32 + pr],
+               make_float2(x_val, sig));
     }
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(groups - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, groups) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -45,7 +44,7 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
         float acc = 0.0f;
         const std::size_t base = (static_cast<std::size_t>(bx) * groups * M + pm) * 32 + pr;
         for (int k = 0; k < groups; ++k) {
-            const float2 xs = xs_partial[base + static_cast<std::size_t>(k) * M * 32];
+            const float2 xs = __ldcg(&xs_partial[base + static_cast<std::size_t>(k) * M * 32]);
             acc = fmaf(xs.x, xs.y, acc);
         }
         const uint16_t bf_bits = f32_to_bf16_bits(acc / static_cast<float>(groups));
@@ -59,8 +58,6 @@ __device__ __forceinline__ void gated_mix_tile_epilogue(
             emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
         }
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, int Parts, int Warps>
@@ -72,8 +69,7 @@ __device__ __forceinline__ void gated_mix_pair_emit_q8(
     constexpr int k_shift = (Parts == 2) ? 1 : 2;
     const int tile32 = bx >> k_shift;
     if (tid == 0) {
-        sm_is_last =
-            (atom_add_acq_rel_gpu(split_done + tile32, 1u) == static_cast<uint32_t>(Parts - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, tile32, Parts) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -86,8 +82,6 @@ __device__ __forceinline__ void gated_mix_pair_emit_q8(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(group_dim >> 5) + tile32;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, lane);
     }
-    __syncthreads();
-    if (tid == 0) split_done[tile32] = 0u;
 }
 
 template <int M, l2::Evict Evict>
@@ -774,6 +768,8 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
     const int g = lane >> 2;
     const int t = lane & 3;
     const int d0 = static_cast<int>(blockIdx.x) * 4;
+    const int m_off = static_cast<int>(blockIdx.y) * 8;
+    const int loc_m = min(8, active_m - m_off);
     const int d_off = g & 3;
     const int d_cur = d0 + d_off;
     const bool valid_d = (d_cur < group_dim);
@@ -785,8 +781,8 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
     const std::size_t c0_bytes = c0 * k_elem_bytes;
     const uint8_t* wa = w + wra * k_row_bytes + c0_bytes;
     const uint8_t* wb = w + wrb * k_row_bytes + c0_bytes;
-    const bool lx = (g < active_m);
-    const __nv_bfloat16* xp = x + static_cast<std::size_t>(lx ? g : 0) * k_cols + c0;
+    const bool lx = (g < loc_m);
+    const __nv_bfloat16* xp = x + static_cast<std::size_t>(lx ? (m_off + g) : 0) * k_cols + c0;
     const uint64_t wpol = l2::policy<Evict>();
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -806,7 +802,8 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
         const int pm = tid >> 2;
         const int pd = tid & 3;
         const int d = d0 + pd;
-        if (pm < active_m && d < group_dim) {
+        if (pm < loc_m && d < group_dim) {
+            const int gm = m_off + pm;
             float mix = 0.0f;
 #pragma unroll
             for (int grp = 0; grp < k_groups; ++grp) {
@@ -816,25 +813,26 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
                     native_row_scale<Fmt>(scales, static_cast<std::size_t>(grp) * group_dim + d);
                 const float gate = sigmoid_f32(round_bf16(dot * sc));
                 const std::size_t xn_off =
-                    (static_cast<std::size_t>(pm) * k_groups + grp) * group_dim + d;
+                    (static_cast<std::size_t>(gm) * k_groups + grp) * group_dim + d;
                 mix = fmaf(__bfloat162float(pdl_ldg_dep_bf16(xn + xn_off)), gate, mix);
             }
             const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
-            out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
+            out_bf16[static_cast<std::size_t>(gm) * group_dim + d] = bf_bits;
             if (tap_out != nullptr) {
-                tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] =
+                tap_out[static_cast<std::size_t>(gm) * tap_row_elems + tap_col_offset + d] =
                     bf_bits;
             }
         }
     }
+    pdl_trigger();
 }
 
 }  // namespace
 
 bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept {
     if (is_native_format(w.format)) {
-        return m >= 1 && m <= k_max_decode_m && native_fused_weight_ok(w, false) && w.cols == 256 &&
-               groups == 4 && group_dim > 0 && groups * group_dim == w.rows;
+        return m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w, false) &&
+               w.cols == 256 && groups == 4 && group_dim > 0 && groups * group_dim == w.rows;
     }
     if (!can_prepare_q8_1(w, m) || w.row_map != nullptr) return false;
     const bool s8tc_ok = w.layout == weights::DenseLayout::s8tc_16x32 && groups == 4 &&
@@ -848,7 +846,7 @@ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_di
     if ((group_dim >> 5) > k_q8_max_blocks || (group_dim >> 5) > k_q8_done_max_tiles) {
         return false;
     }
-    return static_cast<std::size_t>(w.rows) * k_q8_max_m * sizeof(float2) <=
+    return static_cast<std::size_t>(w.rows) * k_max_decode_m * sizeof(float2) <=
            k_q8_partial_floats * sizeof(float);
 }
 
@@ -864,6 +862,11 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        fp8_a16_gated_mix(x_bf16, xn_bf16, m, w, spec, out_bf16, Fp8A16Workspace{}, facts, paths,
+                          stream);
+        return;
+    }
     if (is_native_format(w.format)) {
         SEPPIA_CHECK(x_bf16 != nullptr && !spec.emit_q8,
                      "dense::gemv_gated_mix: native format requires x_bf16 and emit_q8=false");
@@ -880,7 +883,8 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
             });
             return;
         }
-        const dim3 grid(static_cast<unsigned>((spec.group_dim + 3) / 4));
+        const dim3 grid(static_cast<unsigned>((spec.group_dim + 3) / 4),
+                        static_cast<unsigned>((m + 7) / 8));
         dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
             launch_dense(
                 gemv_gated_mix_native_mma_kernel<decltype(fc)::value, decltype(ec)::value>, grid,

@@ -4,6 +4,7 @@
 #include "qwen4_chat_fixture.h"
 #include "serve/auth.h"
 #include "serve/http.h"
+#include "serve/history.h"
 #include "serve/protocol.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -76,6 +78,34 @@ std::string inkling_reply(std::string_view thinking, std::string_view text) {
             .append(text).append(models::inkling2::k_end_message);
     }
     return s.append(models::inkling2::k_end_sampling);
+}
+
+void test_stats_telemetry_refresh() {
+    using namespace std::chrono_literals;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    const LiveStats live{};
+    SchedulerStats queue{};
+    {
+        ScopedEnv ram("SEPPIA_HOST_RAM_MB", "64");
+        const auto initial = serve::stats_json(live, queue);
+        SEPPIA_TEST_EQ(initial.at("system").at("ram_total_bytes").get<std::size_t>(), 64 * k_mib);
+        SEPPIA_TEST_CHECK(initial.at("active_job").is_null());
+    }
+    ScopedEnv ram("SEPPIA_HOST_RAM_MB", "96");
+    queue.running = 1;
+    queue.active.emplace();
+    queue.active->prompt_tokens = 5;
+    queue.active->generated_tokens = 7;
+    auto stats = serve::stats_json(live, queue);
+    SEPPIA_TEST_EQ(stats.at("active_job").at("generated_tokens").get<int>(), 7);
+    SEPPIA_TEST_EQ(stats.at("kv").at("used_tokens").get<int>(), 12);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (stats.at("system").at("ram_total_bytes").get<std::size_t>() != 96 * k_mib &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+        stats = serve::stats_json(live, queue);
+    }
+    SEPPIA_TEST_EQ(stats.at("system").at("ram_total_bytes").get<std::size_t>(), 96 * k_mib);
 }
 
 void test_http_endpoints_and_completions() {
@@ -309,12 +339,31 @@ void test_adversarial_http_and_sse_boundaries() {
         SEPPIA_TEST_EQ(j.at("choices")[0].at("message").at("content").get<std::string>(), "ok");
     }
     const std::string deep = std::string(905, '[') + std::string(905, ']');
+    {
+        const Json deep_history = {
+            {"model", "inkling-2-mini-adv"},
+            {"messages", Json::array({
+                {{"role", "assistant"}, {"content", ""},
+                 {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"},
+                                               {"function", {{"name", "fn"}, {"arguments", deep}}}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        };
+        const Json ok = post_json(ts.cli, "/v1/chat/completions", deep_history, 200);
+        SEPPIA_TEST_EQ(ok.at("choices")[0].at("message").at("content").get<std::string>(), "ok");
+    }
     for (const Json& bad : {
              Json{{"model", "inkling-2-mini-adv"},
                   {"messages", Json::array({
                       {{"role", "assistant"}, {"content", ""},
+                       {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"}}})}},
+                      {{"role", "user"}, {"content", "hi"}},
+                  })}},
+             Json{{"model", "inkling-2-mini-adv"},
+                  {"messages", Json::array({
+                      {{"role", "assistant"}, {"content", ""},
                        {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"},
-                                                     {"function", {{"name", "fn"}, {"arguments", deep}}}}})}},
+                                                     {"function", {{"name", 42}, {"arguments", "{}"}}}}})}},
                       {{"role", "user"}, {"content", "hi"}},
                   })}},
              chat_req("inkling-2-mini-adv", std::string(200, 'a')),
@@ -333,8 +382,13 @@ void test_adversarial_http_and_sse_boundaries() {
     emit_deep_tool = true;
     const auto deep_sse = post_raw(ts.cli, "/v1/chat/completions",
                                    chat_req("inkling-2-mini-adv", "hi", {{"stream", true}}).dump(), 200);
-    SEPPIA_TEST_CHECK(deep_sse.body.find("data: [DONE]") != std::string::npos &&
-                      deep_sse.body.find("x_completion_tokens") == std::string::npos);
+    const SseResult deep_res = collect_sse(deep_sse.body);
+    SEPPIA_TEST_CHECK(deep_res.done && deep_sse.body.find("x_completion_tokens") == std::string::npos);
+    SEPPIA_TEST_EQ(deep_res.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(deep_res.tool_calls[0].at("name").get<std::string>(), "fn");
+    SEPPIA_TEST_CHECK(!deep_res.tool_calls[0].at("arguments").get<std::string>().empty() &&
+                      deep_res.tool_calls[0].at("arguments").get<std::string>().front() == '[');
+    SEPPIA_TEST_EQ(deep_res.finish, "length");
     emit_deep_tool = false;
 
     (void)get_raw(ts.cli, "/health");
@@ -613,6 +667,27 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(codex_tools_ok.at("tools").size(), std::size_t{1});
     SEPPIA_TEST_EQ(codex_tools_ok.at("tools").at(0).at("function").at("name").get<std::string>(), "exec_command");
 
+    const Json codex_goal_req = {
+        {"model", "qwen4-test"}, {"max_output_tokens", 128},
+        {"input", Json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "Earlier conversation"}},
+            {{"type", "function_call_output"}, {"name", "goal_objective"},
+             {"namespace", "agent"}, {"output", "Finish the report"}},
+            {{"type", "message"}, {"role", "user"}, {"content", "Continue the current goal."}},
+        })},
+    };
+    const Json codex_goal_messages = serve::responses_to_chat_body(codex_goal_req).at("messages");
+    SEPPIA_TEST_EQ(codex_goal_messages.size(), std::size_t{3});
+    const Json goal_context = {{"role", "tool"}, {"name", "goal_objective"},
+                               {"content", "goal_objective:\nFinish the report"}};
+    SEPPIA_TEST_CHECK(codex_goal_messages.at(1) == goal_context);
+    SEPPIA_TEST_EQ(codex_goal_messages.at(2).at("content").get<std::string>(), "Continue the current goal.");
+    const Json goal_response = post_json(ts.cli, "/v1/responses", codex_goal_req);
+    SEPPIA_TEST_EQ(goal_response.at("status").get<std::string>(), "completed");
+    const std::string goal_prompt = fmt.tokenizer().decode(ts.engine.calls().back().prompt_ids);
+    SEPPIA_TEST_CHECK(goal_prompt.find("<|im_start|>tool\ngoal_objective:\nFinish the report") !=
+                      std::string::npos);
+
     const Json resp_img_tool = serve::responses_to_chat_body(Json{
         {"input", Json::array({
             {{"type", "function_call"}, {"call_id", "c1"}, {"name", "snap"}, {"arguments", "{}"}},
@@ -658,6 +733,10 @@ void test_anthropic_messages_and_openai_responses() {
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"unknown_item","foo":"bar"}]})"},
              {"/v1/messages", R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"unknown_block"}]}]})"},
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"function_call_output","call_id":"c1","output":123}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"other","namespace":"agent","output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","namespace":"agent","call_id":null,"output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","namespace":"agent","output":123}]})"},
          }) {
         (void)post_raw(ts.cli, bad.first, bad.second, 400);
     }
@@ -915,10 +994,182 @@ void test_api_key_auth() {
                        "authentication_error", 401);
 }
 
+void test_admin_sse_sample_and_ui_copy() {
+    const text::ChatFormat fmt = make_inkling2_test_format();
+    FakeConfig cfg = make_reply_cfg("sse-test-model", fmt, inkling_reply("", "ok"), 8192);
+    cfg.initial_stats.perf_gates.decode_graph = "ON(replays=16)";
+    cfg.initial_stats.perf_gates.l2_hints = "ON";
+    cfg.initial_stats.perf_gates.moe_mma = "OFF(bf16 dequant MMA)";
+
+    serve::ServerOptions opts;
+    opts.model_id = "sse-test-model";
+    opts.stats_history_capacity = 16;
+    opts.separate_admin_listener = true;
+    opts.admin_host = "127.0.0.1";
+    opts.admin_port = 0;
+    TestServer ts(std::move(cfg), fmt, std::move(opts));
+
+    httplib::Client adm("127.0.0.1", ts.server.admin_port());
+    adm.set_read_timeout(5, 0);
+
+    const auto ev = get_raw(adm, "/admin/events?n=1", 200);
+    const auto parsed = parse_named_sse(ev.body);
+    SEPPIA_TEST_CHECK(!parsed.empty());
+    SEPPIA_TEST_EQ(parsed[0].event, std::string("sample"));
+    SEPPIA_TEST_CHECK(parsed[0].data.contains("decode_tok_s") &&
+                      parsed[0].data.contains("kv_used_tokens") &&
+                      parsed[0].data.contains("running") &&
+                      parsed[0].data.contains("waiting") &&
+                      !parsed[0].data.contains("model"));
+
+    const auto admin_page = get_raw(adm, "/admin", 200);
+    SEPPIA_TEST_CHECK(admin_page.body.find("function applySample(") != std::string::npos &&
+                      admin_page.body.find("ev === 'sample'") != std::string::npos);
+
+    const auto index_page = get_raw(ts.cli, "/", 200);
+    SEPPIA_TEST_CHECK(index_page.body.find("Native Anthropic /v1/messages") != std::string::npos &&
+                      index_page.body.find("Native OpenAI /v1/responses") != std::string::npos &&
+                      index_page.body.find("use a /v1/messages proxy") == std::string::npos &&
+                      index_page.body.find("Responses-to-Chat proxy") == std::string::npos);
+
+    const auto prom = get_raw(adm, "/metrics", 200);
+    SEPPIA_TEST_CHECK(
+        prom.body.find("seppia_perf_gate_active{model=\"sse-test-model\",gate=\"decode_graph\"} 1") !=
+            std::string::npos &&
+        prom.body.find("seppia_perf_gate_active{model=\"sse-test-model\",gate=\"moe_mma\"} 0") !=
+            std::string::npos);
+}
+
+void test_responses_reasoning_round_trip_and_prompt_render() {
+    const Json raw_over_summary = serve::responses_to_chat_body(Json{
+        {"input", Json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "check files"}},
+            {{"type", "reasoning"},
+             {"content", Json::array({
+                 {{"type", "reasoning_text"}, {"text", "  step 1\n\t"}},
+                 {{"type", "text"}, {"text", "step 2  "}},
+             })},
+             {"summary", Json::array({
+                 {{"type", "summary_text"}, {"text", "summarized"}}
+             })}},
+            {{"type", "function_call"}, {"call_id", "c1"}, {"name", "ls"}, {"arguments", "{}"}},
+            {{"type", "function_call"}, {"call_id", "c2"}, {"name", "pwd"}, {"arguments", "{}"}},
+            {{"type", "function_call_output"}, {"call_id", "c1"}, {"output", "a.txt"}},
+            {{"type", "function_call_output"}, {"call_id", "c2"}, {"output", "/work"}},
+        })},
+    });
+    SEPPIA_TEST_EQ(raw_over_summary.at("messages").size(), std::size_t{4});
+    const Json& asst0 = raw_over_summary.at("messages").at(1);
+    SEPPIA_TEST_EQ(asst0.at("role").get<std::string>(), "assistant");
+    SEPPIA_TEST_EQ(asst0.at("content").get<std::string>(), "");
+    SEPPIA_TEST_EQ(asst0.at("reasoning_content").get<std::string>(), "  step 1\n\tstep 2  ");
+    SEPPIA_TEST_EQ(asst0.at("tool_calls").size(), std::size_t{2});
+    SEPPIA_TEST_EQ(raw_over_summary.at("messages").at(2).at("role").get<std::string>(), "tool");
+    SEPPIA_TEST_EQ(raw_over_summary.at("messages").at(3).at("role").get<std::string>(), "tool");
+
+    const Json multi_and_text = serve::responses_to_chat_body(Json{
+        {"input", Json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "plan"}},
+            {{"type", "reasoning"},
+             {"summary", Json::array({{{"type", "summary_text"}, {"text", "first\n"}}})}},
+            {{"type", "reasoning"},
+             {"summary", Json::array({{{"type", "summary_text"}, {"text", "second"}}})}},
+            {{"type", "message"}, {"role", "assistant"}, {"content", "Running tools."}},
+            {{"type", "function_call"}, {"call_id", "c3"}, {"name", "read"}, {"arguments", "{\"p\":\"x\"}"}},
+            {{"type", "function_call"}, {"call_id", "c4"}, {"name", "stat"}, {"arguments", "{\"p\":\"y\"}"}},
+            {{"type", "function_call_output"}, {"call_id", "c3"}, {"output", "ok1"}},
+            {{"type", "function_call_output"}, {"call_id", "c4"}, {"output", "ok2"}},
+        })},
+    });
+    SEPPIA_TEST_EQ(multi_and_text.at("messages").size(), std::size_t{4});
+    const Json& asst1 = multi_and_text.at("messages").at(1);
+    SEPPIA_TEST_EQ(asst1.at("role").get<std::string>(), "assistant");
+    SEPPIA_TEST_EQ(asst1.at("content").get<std::string>(), "Running tools.");
+    SEPPIA_TEST_EQ(asst1.at("reasoning_content").get<std::string>(), "first\nsecond");
+    SEPPIA_TEST_EQ(asst1.at("tool_calls").size(), std::size_t{2});
+
+    const Json reasoning_only_and_empty = serve::responses_to_chat_body(Json{
+        {"input", Json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "think"}},
+            {{"type", "reasoning"}, {"summary", Json::array()}},
+            {{"type", "reasoning"},
+             {"summary", Json::array({{{"type", "summary_text"}, {"text", "partial thought"}}})}},
+            {{"type", "message"}, {"role", "user"}, {"content", "continue"}},
+        })},
+    });
+    SEPPIA_TEST_EQ(reasoning_only_and_empty.at("messages").size(), std::size_t{3});
+    SEPPIA_TEST_EQ(reasoning_only_and_empty.at("messages").at(1).at("role").get<std::string>(), "assistant");
+    SEPPIA_TEST_EQ(reasoning_only_and_empty.at("messages").at(1).at("reasoning_content").get<std::string>(),
+                   "partial thought");
+
+    text::Completion turn1{};
+    turn1.reasoning_content = "need weather before answering";
+    turn1.content = "Checking now.";
+    turn1.tool_calls.push_back(text::ToolCall{"call_w1", "get_weather", "{\"city\":\"Rome\"}"});
+    turn1.finish_reason = "tool_calls";
+    const Json non_stream = serve::responses_object_json("rt1", 100, "qwen4-test", turn1, 12, 9, "completed", 0);
+
+    Json replay_input = Json::array({
+        {{"type", "message"}, {"role", "user"}, {"content", "Weather in Rome?"}},
+    });
+    for (const Json& out_item : non_stream.at("output")) replay_input.push_back(out_item);
+    replay_input.push_back(Json{{"type", "function_call_output"}, {"call_id", "call_w1"}, {"output", "22C"}});
+
+    const Json replayed_non_stream = serve::responses_to_chat_body(Json{{"input", replay_input}});
+    SEPPIA_TEST_EQ(replayed_non_stream.at("messages").size(), std::size_t{3});
+    SEPPIA_TEST_EQ(replayed_non_stream.at("messages").at(1).at("reasoning_content").get<std::string>(),
+                   "need weather before answering");
+    SEPPIA_TEST_EQ(replayed_non_stream.at("messages").at(1).at("content").get<std::string>(),
+                   "Checking now.");
+    SEPPIA_TEST_EQ(replayed_non_stream.at("messages").at(1).at("tool_calls").size(), std::size_t{1});
+
+    struct BufferSink final : serve::SseSink {
+        std::string buf;
+        void write(std::string_view s) override { buf.append(s); }
+    } sink;
+    auto writer = serve::make_responses_sse_writer(sink, "rt2", 100, "qwen4-test", 12);
+    writer->write_delta(text::Delta{.reasoning_content = "need weather "}, 1);
+    writer->write_delta(text::Delta{.reasoning_content = "before answering"}, 2);
+    writer->write_delta(
+        text::Delta{.tool_call = text::ToolCallDelta{.index = 0,
+                                                     .id = std::string("call_w2"),
+                                                     .name = std::string("get_weather"),
+                                                     .arguments = "{\"city\":\"Rome\"}"}},
+        3);
+    writer->finish(std::string("tool_calls"), std::nullopt, 9, 0, 5);
+    const auto sse_events = parse_named_sse(sink.buf);
+    SEPPIA_TEST_EQ(sse_events.back().event, "response.completed");
+    Json sse_replay_input = Json::array({
+        {{"type", "message"}, {"role", "user"}, {"content", "Weather in Rome?"}},
+    });
+    for (const Json& out_item : sse_events.back().data.at("response").at("output")) {
+        sse_replay_input.push_back(out_item);
+    }
+    sse_replay_input.push_back(
+        Json{{"type", "function_call_output"}, {"call_id", "call_w2"}, {"output", "22C"}});
+
+    const serve::Json replayed_sse = serve::responses_to_chat_body(serve::Json{
+        {"input", sse_replay_input},
+        {"tools", serve::Json::array({{{"type", "function"},
+                                       {"name", "get_weather"},
+                                       {"parameters", {{"type", "object"}}}}})},
+    });
+    SEPPIA_TEST_EQ(replayed_sse.at("messages").at(1).at("reasoning_content").get<std::string>(),
+                   "need weather before answering");
+    SEPPIA_TEST_EQ(replayed_sse.at("messages").at(1).at("tool_calls").size(), std::size_t{1});
+
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    const text::RenderedPrompt rendered =
+        fmt.render(replayed_sse.at("messages"), replayed_sse.at("tools"), text::ChatOptions{});
+    SEPPIA_TEST_CHECK(rendered.text.find("<think>need weather before answering</think>") !=
+                      std::string::npos);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("serve_stats_http", [] {
+        test_stats_telemetry_refresh();
         test_http_endpoints_and_completions();
         test_queue_full_503();
         test_max_images_truncation();
@@ -929,5 +1180,7 @@ int main() {
         test_anthropic_messages_and_openai_responses();
         test_cached_tokens_usage();
         test_api_key_auth();
+        test_admin_sse_sample_and_ui_copy();
+        test_responses_reasoning_round_trip_and_prompt_render();
     });
 }

@@ -172,21 +172,32 @@ std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexc
         case 2:  return weights::Storage::q4_0;
         case 3:  return weights::Storage::q4_1;
         case 6:  return weights::Storage::q5_0;
+        case 7:  return weights::Storage::q5_1;
         case 8:  return weights::Storage::q8_0;
         case 10: return weights::Storage::q2_k;
         case 11: return weights::Storage::q3_k;
         case 12: return weights::Storage::q4_k;
         case 13: return weights::Storage::q5_k;
         case 14: return weights::Storage::q6_k;
+        case 16: return weights::Storage::iq2_xxs;
+        case 17: return weights::Storage::iq2_xs;
+        case 18: return weights::Storage::iq3_xxs;
+        case 19: return weights::Storage::iq1_s;
         case 20: return weights::Storage::iq4_nl;
+        case 21: return weights::Storage::iq3_s;
+        case 22: return weights::Storage::iq2_s;
         case 23: return weights::Storage::iq4_xs;
         case 24: return weights::Storage::i8;
         case 25: return weights::Storage::i16;
         case 26: return weights::Storage::i32;
         case 27: return weights::Storage::i64;
+        case 29: return weights::Storage::iq1_m;
         case 30: return weights::Storage::bf16;
         case 39: return weights::Storage::mxfp4;
         case 40: return weights::Storage::nvfp4_ggml;
+        case 42: return weights::Storage::q2_0;
+        case 43: return weights::Storage::fp8_e4m3;
+        case 46: return weights::Storage::mxfp8_ggml;
         default: return std::nullopt;
     }
 }
@@ -294,8 +305,13 @@ void File::parse_header_and_tensors() {
         tensors_.push_back(std::move(info));
     }
 
-    data_offset_ = math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
-    if (data_offset_ > slice_bytes_) {
+    const uint64_t aligned =
+        math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
+    if (aligned <= slice_bytes_) {
+        data_offset_ = aligned;
+    } else if (tensors_.empty()) {
+        data_offset_ = static_cast<uint64_t>(cur.pos);
+    } else {
         fail(file_path, "aligned tensor data offset exceeds file size");
     }
 

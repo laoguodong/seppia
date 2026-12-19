@@ -5,7 +5,8 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/dspark.h"
+#include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 
@@ -100,9 +101,10 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (cfg_.facts.cc() < 120) {
-        ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                                "heuristic cuBLASLt", false);
+    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
+        ps.prefill_gemm_pin.hit(true);
+    } else if (cfg_.facts.cc() == 89) {
+        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
     }
     ps.sliding_l2_split.hit(false, "whole chunk", false);
     const bool has_s8tc_moe = std::any_of(
@@ -120,11 +122,7 @@ Inkling2Runtime::~Inkling2Runtime() {
     cuda::drain_teardown(stream_.get());
     cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
-    greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear(stream_.get());
-    batch_graphs_.clear(stream_.get());
-    dflash_tree_.graphs.clear(stream_.get());
-    for (cuda::Graph& g : step_graphs_) g.reset();
+    step_graphs_.clear(stream_.get());
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
     pruned_unembed_.reset();
@@ -146,8 +144,17 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
         sw.valid_vocab_size = k_vocab_unpadded;
+        sw.image_placeholder_token_id = k_image_placeholder_token_id;
     }
     return sw;
+}
+
+std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    const draft::SharedWeights sw = shared_drafter_weights();
+    if (sw.embed.data == nullptr) return nullptr;
+    return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
+                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get());
 }
 
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
@@ -191,15 +198,11 @@ void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
 
     verify_switch_graph_.reset();
     has_verify_switch_ = false;
-    greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear(stream_.get());
-    batch_graphs_.clear(stream_.get());
-    dflash_tree_.graphs.clear(stream_.get());
+    step_graphs_.clear(stream_.get());
     dflash_tree_.warmed = false;
     scratch_->greedy_accept_graph.reset();
     scratch_->has_greedy_accept_graph = false;
     tree_spec_.reset_graphs();
-    for (cuda::Graph& g : step_graphs_) g.reset();
 
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
 
@@ -237,20 +240,38 @@ void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
         }
         cuda::sync_setup(stream_.get());
 
-        step_graphs_[su].capture(stream_.get(), [&] {
-            run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
+        const StepGraphKey dense_key{
+            .kind = StepKind::solo_decode,
+            .head = StepHeadKind::dense_logits,
+            .kv_format = state_->kv_format,
+            .bucket_slots = 1,
+            .rows = m,
+            .max_ctx_tokens = state_->max_ctx_tokens,
+            .history = hist,
+            .record_taps = record_taps,
+        };
+        (void)model::capture_only(step_graphs_, dense_key, stream_.get(), [&] {
+            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+            forward_step(c, dense_key);
         });
-        step_graphs_[su].instantiate(stream_.get());
 
         if (slot == 0 && pruned_unembed_.ready) {
-            greedy_step1_graph_.capture(stream_.get(), [&] {
-                run_decode(1, scratch_->pos_dev, hist, record_taps, stream_.get(), nullptr, nullptr,
-                           false);
-                head::pruned::argmax(out.xf, 1, pruned_unembed_.weights,
-                                     pruned_unembed_.index, scratch_->sampled_dev,
-                                     pruned_unembed_.ws, stream_.get());
+            const StepGraphKey greedy_key{
+                .kind = StepKind::solo_decode,
+                .head = StepHeadKind::pruned_argmax,
+                .kv_format = state_->kv_format,
+                .bucket_slots = 1,
+                .rows = 1,
+                .max_ctx_tokens = state_->max_ctx_tokens,
+                .history = false,
+                .record_taps = record_taps,
+                .pruned_ws = pruned_unembed_.ws.scratch,
+            };
+            (void)model::capture_only(step_graphs_, greedy_key, stream_.get(), [&] {
+                nn::Ctx c =
+                    nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+                forward_step(c, greedy_key);
             });
-            greedy_step1_graph_.instantiate(stream_.get());
         }
 
         state_->reset(stream_.get());

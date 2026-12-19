@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
+#include "kernels/common/q8_quant.cuh"
 
 #include <cstdint>
 #include <limits>
@@ -23,14 +24,14 @@ __device__ __forceinline__ T from_f32(float v) {
     else return __float2half_rn(v);
 }
 
-template <class ActT, class WeightT, bool CenterMean>
+template <class InT, class OutT, class WeightT, bool CenterMean>
 __global__ void __launch_bounds__(k_block_threads)
-row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT* __restrict__ bias,
-                int rows, int cols, float eps, ActT* out) {
+row_norm_kernel(const InT* x, const WeightT* __restrict__ weight, const WeightT* __restrict__ bias,
+                int rows, int cols, float eps, OutT* out) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) return;
-    const ActT* xr = x + static_cast<std::size_t>(row) * cols;
-    ActT* yr = out + static_cast<std::size_t>(row) * cols;
+    const InT* xr = x + static_cast<std::size_t>(row) * cols;
+    OutT* yr = out + static_cast<std::size_t>(row) * cols;
     __shared__ float shared[k_block_threads / k_warp_size];
 
     float mean = 0.0f;
@@ -53,9 +54,9 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
         const float w = weight ? to_f32(weight[c]) : 1.0f;
         if constexpr (CenterMean) {
             const float b = bias ? to_f32(bias[c]) : 0.0f;
-            yr[c] = from_f32<ActT>(fmaf((to_f32(xr[c]) - mean) * inv, w, b));
+            yr[c] = from_f32<OutT>(fmaf((to_f32(xr[c]) - mean) * inv, w, b));
         } else {
-            yr[c] = from_f32<ActT>(to_f32(xr[c]) * inv * w);
+            yr[c] = from_f32<OutT>(to_f32(xr[c]) * inv * w);
         }
     }
 }
@@ -91,6 +92,13 @@ f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ ds
                    std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
     if (i < count) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+__global__ void __launch_bounds__(k_block_threads)
+bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst,
+                   std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
+    if (i < count) dst[i] = __bfloat162float(src[i]);
 }
 
 __global__ void __launch_bounds__(k_block_threads)
@@ -147,14 +155,56 @@ swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t
     out[i] = from_f32<T>(silu_f32(to_f32(gate[i])) * to_f32(up[i]));
 }
 
-template <bool CenterMean, class ActT, class WeightT>
-void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
-                     float eps, ActT* out, cudaStream_t stream) {
+template <class T>
+__global__ void __launch_bounds__(k_block_threads)
+squared_relu_tanh_kernel(T* __restrict__ x, std::size_t count, float clamp) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
+    if (i >= count) return;
+    const float v = to_f32(x[i]);
+    if (v <= 0.0f) {
+        x[i] = from_f32<T>(0.0f);
+        return;
+    }
+    const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+    const float r = t > 0.0f ? t : 0.0f;
+    x[i] = from_f32<T>(isnan(v) ? v : (r * r));
+}
+
+template <bool NeedsSum>
+__global__ void __launch_bounds__(128)
+squared_relu_tanh_to_q8_1_kernel(__nv_bfloat16* __restrict__ x, int total_blocks, float clamp,
+                                 int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int blk = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (blk >= total_blocks) return;
+
+    const std::size_t off = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(lane);
+    const float v = to_f32(x[off]);
+    float out_v = 0.0f;
+    if (!(v <= 0.0f)) {
+        const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+        const float r = t > 0.0f ? t : 0.0f;
+        out_v = isnan(v) ? v : (r * r);
+    }
+    const __nv_bfloat16 bf = __float2bfloat16_rn(out_v);
+    x[off] = bf;
+    const float qv = __bfloat162float(bf);
+    float d = 0.0f;
+    float s = 0.0f;
+    q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + static_cast<std::size_t>(blk) * 8u, d, &s, lane);
+    if (lane == 0) q8_ds[blk] = make_float2(d, s);
+}
+
+template <bool CenterMean, class InT, class OutT, class WeightT>
+void launch_row_norm(const InT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
+                     float eps, OutT* out, cudaStream_t stream) {
     SEPPIA_CHECK(rows >= 0 && cols >= 0, "norm: negative rows or cols");
     if (rows == 0 || cols == 0) return;
     SEPPIA_CHECK(x != nullptr && out != nullptr, "norm: null x or out");
-    row_norm_kernel<ActT, WeightT, CenterMean><<<static_cast<unsigned>(rows), k_block_threads, 0,
-                                                 stream>>>(x, weight, bias, rows, cols, eps, out);
+    row_norm_kernel<InT, OutT, WeightT, CenterMean><<<static_cast<unsigned>(rows), k_block_threads,
+                                                      0, stream>>>(x, weight, bias, rows, cols, eps,
+                                                                   out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -202,6 +252,12 @@ SEPPIA_DEFINE_RMS_NORM(__half, __half)
 SEPPIA_DEFINE_RMS_NORM(__nv_bfloat16, float)
 SEPPIA_DEFINE_RMS_NORM(__half, float)
 #undef SEPPIA_DEFINE_RMS_NORM
+
+void rms_norm(const float* x, const float* weight, int rows, int cols, float eps, __nv_bfloat16* out,
+              cudaStream_t stream) {
+    launch_row_norm<false>(x, weight, static_cast<const float*>(nullptr), rows, cols, eps, out,
+                           stream);
+}
 
 #define SEPPIA_DEFINE_LAYER_NORM(ActT, WeightT)                                                 \
     void layer_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows,        \
@@ -254,6 +310,14 @@ void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+void bf16_to_f32(const __nv_bfloat16* src, float* dst, std::size_t count, cudaStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr, "norm::bf16_to_f32: null pointer");
+    bf16_to_f32_kernel<<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
+        src, dst, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols,
               cudaStream_t stream) {
     SEPPIA_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
@@ -277,6 +341,40 @@ SEPPIA_DEFINE_ACT(gelu_tanh)
 SEPPIA_DEFINE_ACT(gelu_exact)
 SEPPIA_DEFINE_ACT(silu)
 #undef SEPPIA_DEFINE_ACT
+
+void squared_relu_tanh(__nv_bfloat16* x, std::size_t count, float clamp, cudaStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(x != nullptr, "norm::squared_relu_tanh: null pointer");
+    squared_relu_tanh_kernel<__nv_bfloat16>
+        <<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(x, count, clamp);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void squared_relu_tanh(float* x, std::size_t count, float clamp, cudaStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(x != nullptr, "norm::squared_relu_tanh: null pointer");
+    squared_relu_tanh_kernel<float>
+        <<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(x, count, clamp);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void squared_relu_tanh_to_q8_1(__nv_bfloat16* x, int rows, int cols, float clamp, int32_t* q8_qs,
+                               float* q8_ds, bool needs_sum, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(x != nullptr && q8_qs != nullptr && q8_ds != nullptr && (cols & 31) == 0,
+                 "norm::squared_relu_tanh_to_q8_1: invalid arguments");
+    const int total_blocks = rows * (cols >> 5);
+    const unsigned grid = static_cast<unsigned>((total_blocks + 3) / 4);
+    auto* const ds2 = reinterpret_cast<float2*>(q8_ds);
+    if (needs_sum) {
+        squared_relu_tanh_to_q8_1_kernel<true><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                         q8_qs, ds2);
+    } else {
+        squared_relu_tanh_to_q8_1_kernel<false><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                          q8_qs, ds2);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void swiglu(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
     launch_swiglu(x, out, rows, cols, stream);

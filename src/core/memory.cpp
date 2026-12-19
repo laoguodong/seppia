@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <new>
@@ -369,6 +370,26 @@ void MappedHost::reset() noexcept {
     device_ptr_ = nullptr;
     bytes_ = 0;
     reserved_bytes_ = 0;
+}
+
+bool is_integrated(int device) noexcept {
+    constexpr int k_max_cached_devices = 64;
+    if (device == -1 && cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (device < 0 || device >= k_max_cached_devices) return false;
+    static std::array<std::atomic<int8_t>, k_max_cached_devices> cache{};
+    const int8_t cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cache[static_cast<std::size_t>(device)].store(integrated != 0 ? int8_t{2} : int8_t{1},
+                                                  std::memory_order_release);
+    return integrated != 0;
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
