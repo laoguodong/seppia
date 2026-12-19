@@ -10,7 +10,14 @@ namespace seppia::gpu {
 namespace {
 
 constexpr std::size_t k_gib = std::size_t{1} << 30;
+constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
+constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
+
+constexpr bool supports_l2_persist(const Facts& facts) noexcept {
+    return facts.l2_bytes >= k_min_l2_persist_cache_bytes &&
+           facts.persisting_l2_max_bytes >= k_min_l2_persist_max_bytes;
+}
 constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
     return model.hidden / 16;
 }
@@ -68,6 +75,8 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
                                 : SlidingPrefillPath::whole_chunk;
     paths.gates_router = GatesRouterPath::non_coop;
     paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+    paths.l2_persist =
+        supports_l2_persist(facts) ? L2PersistMode::active_state : L2PersistMode::off;
     paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
     return paths;
 }
@@ -125,7 +134,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             break;
 
         case Preset::rtx_5090:
-            p.precision.dense = weights::DenseFormat::int8;
+            p.precision.dense = weights::DenseFormat::fp8;
             p.precision.kv = kv::Format::fp8;
             p.precision.paths.moe_down_nvfp4 = MoeDownPath::fused_persistent;
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
@@ -135,7 +144,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::fixed, 262144};
-            p.prefill_chunk_tokens = 4096;
+            p.prefill_chunk_tokens = 8192;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
             p.vision_mode = VisionMode::resident;
@@ -147,14 +156,16 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::fixed, 65536};
-                p.prefill_chunk_tokens = (facts.vram_bytes >= 48 * k_gib)
-                                             ? (facts.cc() >= 120 ? 8192 : 4096)
-                                             : 2048;
+                p.prefill_chunk_tokens = (facts.cc() >= 120)
+                                             ? 8192
+                                             : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
                 p.vision_mode = VisionMode::resident;
             } else {
-                p.precision.dense = weights::DenseFormat::int8;
+                p.precision.dense = (facts.cc() >= 120 && facts.has_fp8)
+                                        ? weights::DenseFormat::fp8
+                                        : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
                 p.prefill_chunk_tokens = 2048;
@@ -189,6 +200,9 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     if (paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         return "gpu::pick: l2_hints=evict_first is unsupported on this GPU/driver";
     }
+    if (paths.l2_persist == L2PersistMode::active_state && !supports_l2_persist(facts)) {
+        return "gpu::pick: l2_persist=active_state requires >= 32 MiB L2 and >= 16 MiB persisting L2";
+    }
     if (paths.pdl == PdlMode::on && !facts.has_pdl) {
         return "gpu::pick: pdl=on requires sm_90+";
     }
@@ -202,8 +216,7 @@ bool is_supported(kv::Format fmt, const Facts& facts) noexcept {
 }
 
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept {
-    (void)fmt;
-    (void)facts;
+    if (fmt == weights::DenseFormat::fp8) return facts.has_fp8;
     return true;
 }
 

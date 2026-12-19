@@ -24,6 +24,17 @@ enum class ExpertFormat : uint8_t {
     iq4_xs,
     mxfp4,
     exl3,
+    q4_1,
+    q5_1,
+    q2_0,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    iq3_s,
+    mxfp8_block32,
 };
 
 enum class Exl3Codebook : uint8_t {
@@ -43,7 +54,12 @@ static_assert((k_exl3_flag_shared_w13_suh & k_exl3_flag_moe_strips) == 0u);
 enum class GateUpLayout : uint8_t {
     interleaved,
     split,
+    nongated,
 };
+
+constexpr int w13_rows(GateUpLayout layout, int inter) noexcept {
+    return layout == GateUpLayout::nongated ? inter : (2 * inter);
+}
 
 enum class ExpertLayout : uint8_t {
     row_major = 0,

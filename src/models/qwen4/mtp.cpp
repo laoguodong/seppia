@@ -101,6 +101,11 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
             row_bytes = static_cast<std::size_t>(w.cols);
             scale_row_bytes = sizeof(float);
             break;
+        case weights::DenseFormat::mxfp8:
+            if (w.scales == nullptr || (w.cols % 32) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols);
+            scale_row_bytes = static_cast<std::size_t>(w.cols / 32);
+            break;
         case weights::DenseFormat::q2_k:
             if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
             row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
@@ -138,6 +143,7 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
     weights::Dense out = w;
     out.data = base + byte_off;
     out.rows = rows;
+    out.swizzled_scales = nullptr;
     if (scale_row_bytes > 0) {
         out.scales = static_cast<const std::byte*>(w.scales) +
                      static_cast<std::size_t>(row_off) * scale_row_bytes;
@@ -175,13 +181,20 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
     fp = math::hash_combine(fp, static_cast<uint64_t>(max_steps_));
     fingerprint_hash_ = fp;
 
+    tok_stage_done_ = cuda::Event::create();
     allocate_fixed_buffers();
     if (max_ctx_tokens >= 16 && rt_.state_->max_ctx > 0) {
         ensure_allocated(max_ctx_tokens);
     }
 }
 
-MtpDrafter::~MtpDrafter() noexcept { draft_graphs_.clear(); }
+MtpDrafter::~MtpDrafter() noexcept {
+    if (tok_stage_in_flight_) {
+        cuda::drain_teardown(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear();
+}
 
 int MtpDrafter::hc_dim() const noexcept {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
@@ -272,19 +285,27 @@ void MtpDrafter::allocate_scratch() {
 void MtpDrafter::ensure_allocated(int ctx_tokens) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4::MtpDrafter: ctx_tokens must be >= 16");
     const int capped_ctx = std::min(ctx_tokens, k_mtp_max_ctx_tokens);
-    if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr) return;
+    if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr &&
+        (kv_aux_bytes_ == 0 || kv_aux_ != nullptr)) {
+        return;
+    }
 
     draft_graphs_.clear(rt_.stream());
     max_ctx_tokens_ = capped_ctx;
-    kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
-    kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    kv_k_bytes_ = kernels::attn::gqa_k_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
+    kv_v_bytes_ = kernels::attn::gqa_v_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
+    kv_aux_bytes_ = kernels::attn::gqa_aux_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
 
     Bump b = Bump::measure();
     const std::size_t o_k = model::bump_offset(b, kv_k_bytes_);
     const std::size_t o_v = model::bump_offset(b, kv_v_bytes_);
+    const std::size_t o_aux = kv_aux_bytes_ > 0 ? model::bump_offset(b, kv_aux_bytes_) : 0;
     kv_arena_.resize(b.used_bytes(k_align_bytes));
     kv_k_ = kv_arena_.at(o_k);
     kv_v_ = kv_arena_.at(o_v);
+    kv_aux_ = kv_aux_bytes_ > 0 ? kv_arena_.at(o_aux) : nullptr;
 
     allocate_scratch();
     window_.max_ctx = max_ctx_tokens_;
@@ -364,7 +385,7 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     SEPPIA_CHECK(n_kv >= 0 && n_kv <= k_max_decode_m, "qwen4::mtp: kv_tokens exceeds staging cap");
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps, "qwen4::mtp: steps exceeds staging cap");
 
-    const int64_t rope_delta = rt_.state_->rope_pos_delta;
+    const int64_t rope_delta = (active_slot_ == 0) ? rt_.state_->rope_pos_delta : 0;
     for (int i = 0; i < n_kv; ++i) {
         host_step_stage_->kv_toks[i] = draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
     }
@@ -525,6 +546,7 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         pk.pos_dev = pos_dev;
         pk.k_cache = kv_k_;
         pk.v_cache = kv_v_;
+        pk.aux_cache = kv_aux_;
         pk.shape = kernels::attn::GqaShape{
             .q_heads = rt_.model_.q_heads,
             .kv_heads = kv_heads,
@@ -722,6 +744,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             pk.pos_dev = pos_dev;
             pk.k_cache = kv_k_;
             pk.v_cache = kv_v_;
+            pk.aux_cache = kv_aux_;
             pk.shape = shape;
             kernels::attn::gqa_pack_kv(pk, c.stream);
 
@@ -738,6 +761,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             dec.format = kv_fmt_;
             dec.k_cache = kv_k_;
             dec.v_cache = kv_v_;
+            dec.aux_cache = kv_aux_;
             dec.pos0 = 0;
             dec.pos_dev = pos_dev;
             dec.max_ctx_tokens = max_ctx_tokens_;
@@ -815,12 +839,16 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
     SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= max_ctx_tokens_, "qwen4::mtp: KV pairs exceed max_ctx");
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
-    const int rope_delta = static_cast<int>(rt_.state_->rope_pos_delta);
+    const int rope_delta = (active_slot_ == 0) ? static_cast<int>(rt_.state_->rope_pos_delta) : 0;
     auto s = static_cast<cudaStream_t>(stream);
 
     int done = 0;
     while (done < total) {
         const int n = std::min(k_mtp_kv_chunk, total - done);
+        if (tok_stage_in_flight_) {
+            cuda::sync_stage(tok_stage_done_);
+            tok_stage_in_flight_ = false;
+        }
         for (int i = 0; i < n; ++i) {
             host_tok_stage_[i] =
                 draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)], image_token_id());
@@ -830,6 +858,8 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
             CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
+            tok_stage_done_.record(s);
+            tok_stage_in_flight_ = true;
             tok_dev = dev_tok_in_;
         }
         const std::span<const int32_t> stage_span(host_tok_stage_, static_cast<std::size_t>(n));
@@ -1401,6 +1431,9 @@ std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {
     if (kv_v_ != nullptr && kv_v_bytes_ > 0) {
         spans.push_back(ConstDeviceSpan{kv_v_, kv_v_bytes_, 0, 1});
     }
+    if (kv_aux_ != nullptr && kv_aux_bytes_ > 0) {
+        spans.push_back(ConstDeviceSpan{kv_aux_, kv_aux_bytes_, 0, 1});
+    }
     return spans;
 }
 
@@ -1445,9 +1478,9 @@ HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& sett
 draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                           uint64_t seed, Stream stream) {
     const std::array<int32_t, 1> anchor_arr{draft::sanitize_token_id(anchor_token, placeholder_id_)};
-    suffix_.append(token_pos, anchor_arr);
+    solo_suffix().append(token_pos, anchor_arr);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
+    const draft::SuffixMatch m = solo_suffix().lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
         return inner_.override_proposal(
@@ -1479,9 +1512,9 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
                                           int first_verified_pos, float temperature, uint64_t seed,
                                           Stream stream) {
     SEPPIA_CHECK(!verified_tokens.empty(), "qwen4::hybrid_mtp::advance: verified_tokens is empty");
-    suffix_.append(first_verified_pos, verified_tokens);
+    solo_suffix().append(first_verified_pos, verified_tokens);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
+    const draft::SuffixMatch m = solo_suffix().lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev, first_verified_pos - 1,
                                   stream);

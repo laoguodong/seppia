@@ -23,6 +23,31 @@
 #include <utility>
 #include <vector>
 
+namespace seppia::image {
+
+struct GridSpec {
+    int tile_px = 40;
+    int row_extra_tokens = 0;
+    int image_extra_tokens = 0;
+    int min_pixels = 0;
+    int max_tokens = 4096;
+
+    constexpr int tokens(int height_px, int width_px) const noexcept {
+        if (height_px <= 0 || width_px <= 0) return 0;
+        const int step = tile_px > 0 ? tile_px : 40;
+        const int rows = (height_px + step - 1) / step;
+        const int cols = (width_px + step - 1) / step;
+        return rows * (cols + row_extra_tokens) + image_extra_tokens;
+    }
+
+    constexpr bool operator==(const GridSpec&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<GridSpec>);
+static_assert(!std::is_polymorphic_v<GridSpec>);
+
+}  // namespace seppia::image
+
 namespace seppia {
 
 enum class CancelReason : uint8_t {
@@ -35,14 +60,14 @@ enum class CancelReason : uint8_t {
 };
 
 inline constexpr auto k_cancel_reason_names =
-    std::to_array<std::pair<std::string_view, CancelReason>>({
+    std::array<std::pair<std::string_view, CancelReason>, 6>{{
         {"none", CancelReason::none},
         {"stop_sequence", CancelReason::stop_sequence},
         {"client_disconnect", CancelReason::client_disconnect},
         {"admin", CancelReason::admin_cancel},
         {"timeout", CancelReason::timeout},
         {"shutdown", CancelReason::shutdown},
-    });
+    }};
 
 constexpr std::string_view name_of(CancelReason r) noexcept {
     return lookup_name(k_cancel_reason_names, r);
@@ -72,6 +97,12 @@ class TokenConstraint {
     virtual ~TokenConstraint() = default;
 
     virtual bool is_active() const noexcept = 0;
+    virtual bool may_activate_mid_round() const noexcept { return false; }
+    virtual bool may_activate_within(int /*tokens*/) const noexcept {
+        return may_activate_mid_round();
+    }
+    virtual int remaining_before_forced_close() const noexcept { return -1; }
+    virtual std::span<const int32_t> pending_forced_tokens() const noexcept { return {}; }
     virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
     virtual bool try_accept(int32_t token) = 0;
     virtual void accept(int32_t token) = 0;
@@ -131,12 +162,12 @@ enum class ReuseMode : uint8_t {
     parked,
 };
 
-inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+inline constexpr auto k_reuse_names = std::array<std::pair<std::string_view, ReuseMode>, 4>{{
     {"none", ReuseMode::none},
     {"extend", ReuseMode::extend},
     {"checkpoint", ReuseMode::checkpoint},
     {"parked", ReuseMode::parked},
-});
+}};
 
 constexpr std::string_view name_of(ReuseMode m) noexcept { return lookup_name(k_reuse_names, m); }
 
@@ -147,12 +178,12 @@ enum class FinishReason : uint8_t {
     cancelled,
 };
 
-inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+inline constexpr auto k_finish_names = std::array<std::pair<std::string_view, FinishReason>, 4>{{
     {"stop", FinishReason::stop},
     {"length", FinishReason::length},
     {"ctx_limit", FinishReason::ctx_limit},
     {"cancelled", FinishReason::cancelled},
-});
+}};
 
 constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name(k_finish_names, r); }
 
@@ -168,6 +199,7 @@ struct GenerateStats {
     int spec_rounds = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
+    tier::Location reuse_location = tier::Location::host_ram;
     FinishReason finish = FinishReason::stop;
 };
 
@@ -198,10 +230,10 @@ enum class LoraMode : uint8_t {
     dynamic,
 };
 
-inline constexpr auto k_lora_mode_names = std::to_array<std::pair<std::string_view, LoraMode>>({
+inline constexpr auto k_lora_mode_names = std::array<std::pair<std::string_view, LoraMode>, 2>{{
     {"folded", LoraMode::folded},
     {"dynamic", LoraMode::dynamic},
-});
+}};
 
 constexpr std::string_view name_of(LoraMode m) noexcept {
     return lookup_name(k_lora_mode_names, m);
@@ -224,7 +256,11 @@ struct LoraAdapterInfo {
 struct PerfGates {
     std::string decode_graph;
     std::string spec_graph;
+    std::string mega_graph;
+    std::string wide_suffix;
+    std::string batch_tree;
     std::string l2_hints;
+    std::string l2_persist;
     std::string prefill_gemm_pin;
     std::string sliding_l2_split;
     std::string moe_mma;
@@ -269,25 +305,6 @@ struct LiveStats {
     GenerateStats last_request{};
 };
 
-enum class PleIoPreference : uint8_t {
-    auto_pick,
-    direct,
-    mmap,
-    ram,
-};
-
-inline constexpr auto k_ple_io_names =
-    std::to_array<std::pair<std::string_view, PleIoPreference>>({
-        {"auto", PleIoPreference::auto_pick},
-        {"direct", PleIoPreference::direct},
-        {"mmap", PleIoPreference::mmap},
-        {"ram", PleIoPreference::ram},
-    });
-
-constexpr std::string_view name_of(PleIoPreference p) noexcept {
-    return lookup_name(k_ple_io_names, p);
-}
-
 struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
@@ -297,8 +314,10 @@ struct Options {
     std::vector<LoraAdapterSpec> loras;
     int device_index = 0;
     bool use_cuda_graphs = true;
+    bool strict_fastpath = false;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    bool allow_prompt_skip = true;
     int max_batch_slots = 0;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     int itl_target_ms = 0;
@@ -331,7 +350,8 @@ class Engine {
     virtual bool supports_prompt_logprobs() const noexcept { return false; }
     virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
     virtual int max_batch_slots() const noexcept { return 1; }
-    virtual int vision_tile_px() const noexcept { return 40; }
+    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::span<const int> device_indices() const noexcept {
         return std::span<const int>(&device_index_, 1);
     }
@@ -340,6 +360,7 @@ class Engine {
     virtual bool wake_from_ram() { return false; }
     virtual bool is_parked() const noexcept { return false; }
     virtual void clear_caches(tier::TierMask /*mask*/ = tier::TierMask::all) {}
+    virtual std::size_t flush_kv_to_disk() { return 0; }
     virtual int max_batch() const noexcept { return 1; }
     virtual bool set_max_batch_limit(int max_batch) noexcept { return max_batch == 1; }
     virtual LiveStats live_stats() const = 0;

@@ -30,6 +30,8 @@ HOT_DIRS = (
     "src/edit/",
     "src/engine/live.cpp",
     "src/engine/loop.",
+    "src/engine/loop_",
+    "src/engine/loop/",
     "src/engine/validate.",
 )
 PIN_DIRS = (
@@ -40,6 +42,8 @@ PIN_DIRS = (
     "src/edit/",
     "src/engine/live.cpp",
     "src/engine/loop.",
+    "src/engine/loop_",
+    "src/engine/loop/",
     "src/engine/validate.",
 )
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")
@@ -54,7 +58,11 @@ PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 PERF_SHADOW_FIELDS = (
     "decode_graph",
     "spec_graph",
+    "mega_graph",
+    "wide_suffix",
+    "batch_tree",
     "l2_hints",
+    "l2_persist",
     "prefill_gemm_pin",
     "sliding_l2_split",
     "moe_mma",
@@ -96,6 +104,15 @@ HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
 PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
+DSMEM_STORE_RE = re.compile(r"\bst\.(?:async\.)?shared::cluster\b")
+CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
+SPLITK_RELAXED_DONE_RE = re.compile(
+    r"\batomicAdd\s*\(\s*[^,;\n)]*\b(?:done|split_done|done_ctas)\b"
+)
+TOK_ID_LOAD_RE = re.compile(
+    r"\b(tok\w*)\s*=\s*[^;\n]*(?:\btokens\b|\btoken_ids\b|\bdev_tokens\b|\bids\b)"
+)
 LOCAL_KERNEL_ALIAS_RE = re.compile(
     r"\b(?:constexpr\s+)?(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_][\w:]*)"
 )
@@ -172,6 +189,50 @@ TEXT_MODEL_NAME_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
+MODEL_HOT_BASENAMES = frozenset(
+    {"forward.cpp", "batch.cpp", "spec.cpp", "mtp.cpp", "mtp_slots.cpp", "decode.cpp", "prefill.cpp"}
+)
+SETUP_FN_PREFIX_RE = re.compile(
+    r"^(?:init_|allocate_|alloc_|ensure_|load_|upload_|reserve_|create_|setup_|build_|prepare_|warm_|make_)"
+)
+EAGER_FN_NAME_RE = re.compile(r"(?:^|::)(?:~|run_step_eager\b|.*_eager\b)")
+MEMCPY_ASYNC_RE = re.compile(r"\bcudaMemcpyAsync\s*\(")
+DEVICE_BUF_ALLOC_RE = re.compile(
+    r"\b(?:cuda::)?DeviceBuffer\s*(?:([A-Za-z_]\w*)\s*)?([({])"
+)
+STACK_CONTAINER_DECL_RE = re.compile(
+    r"\bstd::(?:array|vector)\s*<[^;{}]+>\s+(?:const\s+)?([A-Za-z_]\w*)\b"
+)
+STACK_SCALAR_OR_REF_DECL_RE = re.compile(
+    r"(?:^|[;{}])\s*(?:const\s+)?(?:std::)?[A-Za-z_][\w:]*(?:\s*([&*])\s*|\s+)"
+    r"(?:const\s+)?([A-Za-z_]\w*)\s*(?:=([^;{}]*)|[({;])"
+)
+L2_PERSIST_MEMBER_RE = re.compile(r"\b(?:cuda::)?L2PersistPartition\s+([A-Za-z_]\w*)\s*(?:\{\s*\})?\s*;")
+L2_PERSIST_CTOR_RE = re.compile(r"\b(?:cuda::)?L2PersistPartition\s*\(\s*[^)\s]")
+L2_APPLY_WINDOW_RE = re.compile(r"\bapply_l2_access_window\s*\(")
+SILENT_GRAPHS_OFF_RE = re.compile(
+    r"\bgraphs_enabled_\s*=\s*(?:false\b|[^;\n]*\?[^:;\n]*:\s*false\b)"
+)
+SILENT_MEGA_OFF_RE = re.compile(r"\b(?:solo_drafter_mega|use_mega)\s*=\s*false\b")
+SILENT_DEVICE_DRAFTS_OFF_RE = re.compile(
+    r"(?:\.\s*supports_device_drafts\s*=\s*false\b|bool\s+supports_device_drafts\s*\([^)]*\)[^{;]*\{\s*return\s+false\s*;\s*\})"
+)
+GRAPH_TELEMETRY_TOKENS = (
+    "perf::state().note",
+    "record_mega_graph",
+    "record_batch_tree",
+    "record_wide_suffix",
+    "record_off",
+    "decode_graph.hit",
+    "spec_graph.hit",
+    "mega_graph.hit",
+    "batch_tree.hit",
+    "l2_persist.hit",
+)
+PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_\w*|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
+SET_SLOT_PAGES_OVERRIDE_RE = re.compile(r"\bset_slot_pages\s*\([^)]*\)\s*override\b")
+COPY_KV_PAGES_OVERRIDE_RE = re.compile(r"\bcopy_kv_pages\s*\([^)]*\)\s*override\b")
+
 
 class Finding(NamedTuple):
     file: str
@@ -185,6 +246,8 @@ class CudaFunc(NamedTuple):
     name: str
     start_line: int
     end_line: int
+    body_start: int
+    body_end: int
     direct_wait: bool
     callees: frozenset[str]
 
@@ -286,7 +349,9 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
         body_mk = masked[body_start:body_end]
         direct_wait = bool(PDL_WAIT_RE.search(body_cf))
         callees = frozenset(cm.group(1) for cm in CALL_IDENT_RE.finditer(body_mk) if cm.group(1) not in CUDA_SIG_SKIP)
-        funcs.append(CudaFunc(kind, func_name, start_line, end_line, direct_wait, callees))
+        funcs.append(
+            CudaFunc(kind, func_name, start_line, end_line, body_start, body_end, direct_wait, callees)
+        )
         cursor = body_end
     return funcs
 
@@ -667,6 +732,412 @@ def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> 
     return False
 
 
+def find_cuda_kernel_hazards(
+    rel: str,
+    funcs: list[CudaFunc],
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Detect cluster relaxed barriers after DSMEM stores, relaxed split-K done atomics, and unguarded token gathers."""
+    findings: list[Finding] = []
+    for fn in funcs:
+        body_cf = comment_free[fn.body_start : fn.body_end]
+        body_mk = masked[fn.body_start : fn.body_end]
+
+        if store_m := DSMEM_STORE_RE.search(body_cf):
+            for rel_m in CLUSTER_ARRIVE_RELAXED_RE.finditer(body_cf):
+                if rel_m.start() <= store_m.start():
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + rel_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cluster-relaxed-after-dsmem",
+                        f"barrier.cluster.arrive.relaxed after st.shared::cluster in {fn.name}(); "
+                        "use barrier.cluster.arrive.release.aligned",
+                    )
+                )
+
+        for atom_m in SPLITK_RELAXED_DONE_RE.finditer(body_mk):
+            ln = masked.count("\n", 0, fn.body_start + atom_m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "splitk-relaxed-done",
+                    f"relaxed atomicAdd on completion counter in {fn.name}(); "
+                    "use atom_add_acq_rel_gpu / splitk_arrive_last_u32 + __ldcg",
+                )
+            )
+
+        if fn.kind != "__global__":
+            continue
+        seen_tok_vars: set[str] = set()
+        for tok_m in TOK_ID_LOAD_RE.finditer(body_mk):
+            tok_var = tok_m.group(1)
+            if tok_var in seen_tok_vars:
+                continue
+            seen_tok_vars.add(tok_var)
+            gather_re = re.compile(
+                rf"(?:\b(?:table|embed|emb)\w*\s*\+[^;\n]*\b{re.escape(tok_var)}\b"
+                rf"|\b(?:load_row_scale|load_block)\s*\([^;\n]*\b{re.escape(tok_var)}\b)"
+            )
+            gather_m = gather_re.search(body_mk, tok_m.end())
+            if not gather_m:
+                continue
+            bounds_re = re.compile(
+                rf"(?:static_cast\s*<[^>]+>\s*\(\s*{re.escape(tok_var)}\s*\)|\b{re.escape(tok_var)}\b)"
+                rf"\s*(?:<|>=|<=|>)"
+            )
+            if bounds_re.search(body_mk[tok_m.end() : gather_m.start()]):
+                continue
+            ln = masked.count("\n", 0, fn.body_start + gather_m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unguarded-tok-gather",
+                    f"unguarded token ID '{tok_var}' gather into table/embed in {fn.name}(); "
+                    "bounds-check static_cast<uint64_t>(tok) < static_cast<uint64_t>(vocab_rows)",
+                )
+            )
+    return findings
+
+
+def _split_call_args(s: str, open_paren_pos: int) -> tuple[list[str], int]:
+    """Return (args, end_pos_after_close_paren) for a call starting at '('."""
+    n = len(s)
+    i = open_paren_pos + 1
+    paren = 1
+    brace = bracket = angle = 0
+    start = i
+    args: list[str] = []
+    while i < n and paren > 0:
+        ch = s[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+            if paren == 0:
+                args.append(s[start:i].strip())
+                return args, i + 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "<" and paren == 1 and brace == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and angle > 0 and paren == 1 and brace == 0 and bracket == 0:
+            angle -= 1
+        elif ch == "," and paren == 1 and brace == 0 and bracket == 0 and angle == 0:
+            args.append(s[start:i].strip())
+            start = i + 1
+        i += 1
+    return args, i
+
+
+class HostFunc(NamedTuple):
+    qual_name: str
+    short_name: str
+    params: str
+    body_start: int
+    body_end: int
+    start_line: int
+    end_line: int
+
+
+def index_host_functions(masked: str) -> list[HostFunc]:
+    """Parse top-level / namespace-level C++ function bodies for hot-path audits."""
+    funcs: list[HostFunc] = []
+    n = len(masked)
+    i = 0
+    depth = 0
+    while i < n:
+        ch = masked[i]
+        if ch == "{":
+            if depth <= 3:
+                prefix = masked[max(0, i - 640) : i]
+                cut = max(prefix.rfind(";"), prefix.rfind("}"), prefix.rfind("{"))
+                cand = prefix[cut + 1 :].strip()
+                if (
+                    cand
+                    and not cand.startswith(("namespace", "struct", "class", "enum", "union", "if", "else", "for", "while", "switch", "try", "catch", "extern"))
+                    and ")" in cand
+                    and "(" in cand
+                ):
+                    sig = re.sub(r"\)\s*(?:noexcept\s*)?:\s*.*$", ")", cand, flags=re.S)
+                    close_p = sig.rfind(")")
+                    pdepth = 1
+                    k = close_p - 1
+                    while k >= 0 and pdepth > 0:
+                        if sig[k] == ")":
+                            pdepth += 1
+                        elif sig[k] == "(":
+                            pdepth -= 1
+                        k -= 1
+                    if pdepth == 0:
+                        open_p = k + 1
+                        nm = re.search(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*$", sig[:open_p].rstrip())
+                        if nm:
+                            qual = nm.group(1)
+                            short = qual.rsplit("::", 1)[-1]
+                            if short not in ("if", "for", "while", "switch", "catch", "operator", "alignas", "decltype"):
+                                body_end = _skip_balanced(masked, i, "{", "}")
+                                start_ln = masked.count("\n", 0, i) + 1
+                                end_ln = masked.count("\n", 0, body_end) + 1
+                                funcs.append(
+                                    HostFunc(qual, short, sig[open_p + 1 : close_p], i, body_end, start_ln, end_ln)
+                                )
+                                i = body_end
+                                continue
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+        i += 1
+    return funcs
+
+
+def _is_setup_function(fn: HostFunc | None) -> bool:
+    if fn is None:
+        return False
+    short = fn.short_name
+    if short.startswith("~"):
+        return True
+    if "::" in fn.qual_name:
+        cls = fn.qual_name.rsplit("::", 2)[-2]
+        if cls == short:
+            return True
+    return bool(SETUP_FN_PREFIX_RE.match(short))
+
+
+def _enclosing_host_func(funcs: list[HostFunc], pos: int) -> HostFunc | None:
+    for fn in funcs:
+        if fn.body_start <= pos < fn.body_end:
+            return fn
+    return None
+
+
+def find_model_fastpath_hazards(
+    rel: str,
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Check model-family fast-path contracts: UVA embed, stack H2D, hot DeviceBuffer, silent graph disables."""
+    parts = Path(rel).parts
+    if not (len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common"):
+        return []
+    fname = Path(rel).name
+    if Path(rel).suffix != ".cpp":
+        return []
+
+    findings: list[Finding] = []
+
+    # 1. host-embed-skip-trymap: load*.cpp pins host embeddings without trying UVA cuda::try_map() first
+    if fname.startswith("load"):
+        has_eoh = bool(re.search(r"\bembed_on_host\b", masked))
+        has_trymap = bool(re.search(r"\btry_map\s*\(", masked))
+        if has_eoh and not has_trymap:
+            pin_m = re.search(r"\btry_pin\s*\(", masked)
+            if pin_m is not None:
+                ln = masked.count("\n", 0, pin_m.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "host-embed-skip-trymap",
+                            "host embedding load uses try_pin() without attempting UVA cuda::try_map() first; "
+                            "try_map() avoids embed_on_host=true and preserves device drafts / mega-graphs",
+                        )
+                    )
+
+    host_funcs = index_host_functions(masked)
+    cf_lines = comment_free.split("\n")
+
+    if fname in MODEL_HOT_BASENAMES:
+        for m in MEMCPY_ASYNC_RE.finditer(masked):
+            args, _ = _split_call_args(masked, m.end() - 1)
+            if len(args) < 4 or "cudaMemcpyHostToDevice" not in args[3]:
+                continue
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            fn = _enclosing_host_func(host_funcs, m.start())
+            if _is_setup_function(fn):
+                continue
+            fn_lo = (fn.start_line - 1) if fn else 0
+            fn_hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines))
+            note_lo = max(fn_lo, ln - 1 - 10)
+            note_hi = min(fn_hi, ln - 1 + 3)
+            if any("pageable_h2d" in cf_lines[j] for j in range(note_lo, note_hi)):
+                continue
+
+            src = args[1].strip()
+            body_prefix = masked[fn.body_start : m.start()] if fn else masked[: m.start()]
+            params_str = fn.params if fn else ""
+
+            dm = re.match(r"^([A-Za-z_]\w*)\s*\.\s*data\s*\(\s*\)", src)
+            if dm:
+                var = dm.group(1)
+                if var in {cm.group(1) for cm in STACK_CONTAINER_DECL_RE.finditer(body_prefix)}:
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "hot-stack-h2d",
+                            f"cudaMemcpyAsync H2D reads stack container '{var}.data()' in {fn.short_name if fn else fname}(); "
+                            "stage through persistent cuda::PinnedHost/MappedHost buffer",
+                        )
+                    )
+                    continue
+
+            am = re.match(r"^&\s*([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*|\[[^\]]*\])*)$", src)
+            if am:
+                var = am.group(1)
+                if PINNED_REF_HINT_RE.search(src) or var in ("state_", "scratch_", "weights_"):
+                    continue
+                is_pinned_ref = False
+                is_local_or_host_ref = False
+                for dm2 in STACK_SCALAR_OR_REF_DECL_RE.finditer(body_prefix):
+                    if dm2.group(2) != var:
+                        continue
+                    ptr_or_ref = (dm2.group(1) or "").strip()
+                    init_expr = (dm2.group(3) or "").strip()
+                    if ptr_or_ref == "*" or (ptr_or_ref == "&" and PINNED_REF_HINT_RE.search(init_expr)):
+                        is_pinned_ref = True
+                    else:
+                        is_local_or_host_ref = True
+                if not is_local_or_host_ref and not is_pinned_ref:
+                    pm = re.search(rf"(?:^|,)\s*([^,]*?)\b{re.escape(var)}\b\s*(?:=|,|$)", params_str)
+                    if pm:
+                        ptype = pm.group(1)
+                        if "*" not in ptype and (
+                            "&" not in ptype or ("const" in ptype and not PINNED_REF_HINT_RE.search(ptype))
+                        ):
+                            is_local_or_host_ref = True
+                if is_local_or_host_ref and not is_pinned_ref:
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "hot-stack-h2d",
+                            f"cudaMemcpyAsync H2D takes address of stack/pageable '{src}' in {fn.short_name if fn else fname}(); "
+                            "stage through persistent cuda::PinnedHost/MappedHost buffer",
+                        )
+                    )
+
+        for m in DEVICE_BUF_ALLOC_RE.finditer(masked):
+            open_pos = m.end() - 1
+            open_ch = m.group(2)
+            close_pos = _skip_balanced(masked, open_pos, open_ch, ")" if open_ch == "(" else "}")
+            if not masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip():
+                continue
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            fn = _enclosing_host_func(host_funcs, m.start())
+            if fn is None or _is_setup_function(fn):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "hot-device-buffer-alloc",
+                    f"cuda::DeviceBuffer allocation inside hot {fn.short_name}() triggers synchronous cudaMalloc/cudaFree; "
+                    "allocate from nn::Ctx or persistent state arena",
+                )
+            )
+
+    def has_fn_telemetry(idx_line: int, fn: HostFunc | None) -> bool:
+        lo = max((fn.start_line - 1) if fn else 0, idx_line - 10)
+        hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines), idx_line + 8)
+        return any(any(tok in cf_lines[j] for tok in GRAPH_TELEMETRY_TOKENS) for j in range(lo, hi))
+
+    for pat, kind, skip_eager in (
+        (SILENT_GRAPHS_OFF_RE, "graphs_enabled_ = false", True),
+        (SILENT_MEGA_OFF_RE, "solo_drafter_mega/use_mega = false", False),
+        (SILENT_DEVICE_DRAFTS_OFF_RE, "hardcoded supports_device_drafts = false", False),
+    ):
+        for m in pat.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            fn = _enclosing_host_func(host_funcs, m.start())
+            if skip_eager and fn is not None and EAGER_FN_NAME_RE.search(fn.qual_name):
+                continue
+            if not has_fn_telemetry(ln - 1, fn):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "silent-graph-disable",
+                        f"silent fast-path disable ({kind}) without perf::state() reason telemetry",
+                    )
+                )
+
+    return findings
+
+
+def find_family_tree_hazards(
+    masked_by_file: dict[str, str],
+    raw_lines_by_file: dict[str, list[str]],
+) -> list[Finding]:
+    """Cross-file per-family structural checks: dead L2PersistPartition members & missing copy_kv_pages."""
+    families: dict[str, list[str]] = {}
+    for rel in masked_by_file:
+        parts = Path(rel).parts
+        if len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+            families.setdefault(parts[2], []).append(rel)
+
+    findings: list[Finding] = []
+    for fam, rels in sorted(families.items()):
+        fam_masked = "\n".join(masked_by_file[r] for r in rels)
+        headers = [r for r in sorted(rels) if r.endswith(".h")]
+        checks = (
+            (
+                bool(L2_PERSIST_CTOR_RE.search(fam_masked)) or bool(L2_APPLY_WINDOW_RE.search(fam_masked)),
+                L2_PERSIST_MEMBER_RE,
+                "dead-l2-persist-member",
+                lambda m: (
+                    f"L2PersistPartition member '{m.group(1)}' in family '{fam}' is never constructed or applied via apply_l2_access_window()"
+                ),
+            ),
+            (
+                bool(COPY_KV_PAGES_OVERRIDE_RE.search(fam_masked)),
+                SET_SLOT_PAGES_OVERRIDE_RE,
+                "paged-runtime-missing-copy-kv-pages",
+                lambda _m: (
+                    f"paged ModelRuntime in family '{fam}' overrides set_slot_pages() without overriding copy_kv_pages(); "
+                    "base no-op breaks reuse=checkpoint/parked tail-page copies"
+                ),
+            ),
+        )
+        for satisfied, pattern, rule, msg_fn in checks:
+            if satisfied:
+                continue
+            for r in headers:
+                mk = masked_by_file[r]
+                raw = raw_lines_by_file[r]
+                for m in pattern.finditer(mk):
+                    ln = mk.count("\n", 0, m.start()) + 1
+                    if not is_allowed(raw, ln - 1):
+                        findings.append(Finding(r, ln, rule, msg_fn(m)))
+    return findings
+
+
 def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
     """Detect unchecked critical CUDA/cuBLASLt calls and literal null-stream cudaLaunchHostFunc()."""
     findings: list[Finding] = []
@@ -734,11 +1205,27 @@ def scan_file(
     is_hot = rel.startswith(HOT_DIRS)
     is_pin = rel.startswith(PIN_DIRS)
     is_getenv_forbidden = not rel.startswith(GETENV_ALLOWED_PREFIXES)
-    is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel
+    is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel or path.suffix in {".cu", ".cuh"}
     is_kernel_nn = rel.startswith(KERNEL_NN_DIRS)
     is_text = rel.startswith(TEXT_DIRS)
     layer = layer_of(rel)
     dev_spans = device_ranges or []
+    parts = Path(rel).parts
+    if (
+        len(parts) >= 4
+        and parts[0:2] == ("src", "models")
+        and parts[2] != "common"
+        and path.suffix in {".cu", ".cuh"}
+        and parts[3] != "kernels"
+    ):
+        out.append(
+            Finding(
+                rel,
+                1,
+                "family-kernel-dir",
+                f"family CUDA file '{rel}' must live under src/models/{parts[2]}/kernels/",
+            )
+        )
 
     def in_device_body(line_no: int) -> bool:
         return any(lo <= line_no <= hi for lo, hi in dev_spans)
@@ -832,6 +1319,7 @@ def scan_file(
                 )
             )
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
+    out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     return out
 
 
@@ -841,6 +1329,7 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
         "nn_files": 0,
         "text_files": 0,
         "common_files": 0,
+        "family_files": 0,
         "hot_files": 0,
         "pin_files": 0,
     }
@@ -868,6 +1357,12 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 funcs_by_file[rel] = index_cuda_functions(cf, mk)
 
     wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
+    globals_by_name: dict[str, list[str]] = {}
+    for rel_f, fns_f in funcs_by_file.items():
+        for fn in fns_f:
+            if fn.kind == "__global__":
+                globals_by_name.setdefault(fn.name, []).append(rel_f)
+    pdl_globals: set[tuple[str, str]] = set()
 
     findings: list[Finding] = []
     for path, rel in files:
@@ -879,6 +1374,9 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             counts["text_files"] += 1
         if rel.startswith(COMMON_MODELS_DIR):
             counts["common_files"] += 1
+        parts = Path(rel).parts
+        if len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+            counts["family_files"] += 1
         if rel.startswith(HOT_DIRS):
             counts["hot_files"] += 1
         if rel.startswith(PIN_DIRS):
@@ -897,6 +1395,15 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
         )
 
         if path.suffix in {".cu", ".cuh"}:
+            findings.extend(
+                find_cuda_kernel_hazards(
+                    rel,
+                    funcs_by_file[rel],
+                    cf_by_file[rel],
+                    masked_by_file[rel],
+                    raw_lines_by_file[rel],
+                )
+            )
             findings.extend(
                 find_msvc_nested_lambda_captures(
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
@@ -917,12 +1424,17 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
                     continue
                 kname = extract_kernel_name(args[0])
+                resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
+                if resolved != kname:
+                    kname = resolved
                 has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
-                if not has_wait:
-                    resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
-                    if resolved != kname:
-                        kname = resolved
-                        has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
+                cands = globals_by_name.get(kname, [])
+                if rel in cands:
+                    pdl_globals.add((rel, kname))
+                else:
+                    cuh_cands = [r for r in cands if r.endswith(".cuh")]
+                    for r in cuh_cands or cands:
+                        pdl_globals.add((r, kname))
                 if not has_wait:
                     findings.append(
                         Finding(
@@ -932,6 +1444,52 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                             f"{callee}({kname}, ...) enables PDL but kernel lacks pdl_wait()/pdl_wait_fenced()",
                         )
                     )
+
+    for rel, fns in sorted(funcs_by_file.items()):
+        if rel in {"src/kernels/common/pdl.cuh", "src/kernels/common/l2.cuh"}:
+            continue
+        pdl_in_file = [fn for fn in fns if fn.kind == "__global__" and (rel, fn.name) in pdl_globals]
+        if not pdl_in_file:
+            continue
+        dev_by_name: dict[str, list[CudaFunc]] = {}
+        for fn in fns:
+            if fn.kind == "__device__":
+                dev_by_name.setdefault(fn.name, []).append(fn)
+        checked: list[CudaFunc] = list(pdl_in_file)
+        seen_dev: set[str] = set()
+        queue: set[str] = set()
+        for fn in pdl_in_file:
+            queue |= fn.callees
+        while queue:
+            dname = queue.pop()
+            if dname in seen_dev or dname not in dev_by_name:
+                continue
+            seen_dev.add(dname)
+            for dfn in dev_by_name[dname]:
+                checked.append(dfn)
+                queue |= dfn.callees
+        mk_lines = masked_by_file[rel].splitlines()
+        raw_lines = raw_lines_by_file[rel]
+        seen_lines: set[int] = set()
+        for fn in checked:
+            for ln in range(fn.start_line, fn.end_line + 1):
+                if ln in seen_lines or ln - 1 >= len(mk_lines):
+                    continue
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                if m := PDL_NONCOHERENT_LDG_RE.search(mk_lines[ln - 1]):
+                    seen_lines.add(ln)
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "pdl-noncoherent-ldg",
+                            f"{m.group(1)}() inside PDL-launched {fn.kind} {fn.name}(); "
+                            "use pdl_load_gpu_relaxed_* for mutable inter-kernel buffers or "
+                            "ld_ro_weight_* for immutable weights",
+                        )
+                    )
+    findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
     return findings, counts
 
 
@@ -949,10 +1507,12 @@ def print_findings(findings: list[Finding], header: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static performance & correctness linter for seppia")
+    parser.add_argument("--root", default=None, help="Repository root to scan (default: repo containing this script)")
     parser.add_argument("--report", action="store_true", help="Print full breakdown by rule & file and exit 0")
     parser.add_argument("--strict", action="store_true", help="Fail (exit 1) on any violation (default)")
     args = parser.parse_args(argv)
-    findings, counts = scan_tree()
+    scan_root = Path(args.root).resolve() if args.root else ROOT
+    findings, counts = scan_tree(scan_root)
     missing = [k for k, v in counts.items() if v == 0]
     if missing:
         print(f"perf-lint SELF-CHECK FAILED: empty category counts: {missing} (counts={counts})", file=sys.stderr)

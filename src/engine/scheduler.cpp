@@ -246,10 +246,10 @@ JobSnapshot Job::snapshot(bool is_active, Clock::time_point now) const {
                              ? std::max(0.0, std::chrono::duration<double>(*started - submitted_at).count())
                              : 0.0;
         s.phase = prefill_done_.load(std::memory_order_acquire) ? "decode" : "prefill";
-        if (first_tok.has_value() && s.generated_tokens > 1) {
-            const double dec_s =
+        if (first_tok.has_value()) {
+            s.decode_s =
                 std::max(1e-6, std::chrono::duration<double>(now - *first_tok).count());
-            s.tok_s = static_cast<double>(s.generated_tokens - 1) / dec_s;
+            s.tok_s = static_cast<double>(std::max(0, s.generated_tokens - 1)) / s.decode_s;
         }
     }
     return s;
@@ -367,12 +367,16 @@ void Scheduler::set_max_queue(int max_queue) noexcept {
 }
 
 SchedulerStats Scheduler::stats() const {
-    std::lock_guard lock(mu_);
-    return SchedulerStats{
+    std::unique_lock lock(mu_);
+    SchedulerStats out{
         static_cast<int>(waiting_.size()),
         static_cast<int>(active_.size()),
         max_queue_.load(std::memory_order_acquire),
     };
+    const auto solo = active_.size() == 1 ? active_.front() : nullptr;
+    lock.unlock();
+    if (solo) out.active = solo->snapshot(true, Clock::now());
+    return out;
 }
 
 void Scheduler::close() {
@@ -546,11 +550,13 @@ void Scheduler::run_job(Job& job) {
         st.queue_wait_s = queue_wait_s;
         job.record_stats(st);
         char fields[256];
+        const int safe_prompt = std::max(0, st.prompt_tokens);
+        const int safe_reused = std::clamp(st.reused_tokens, 0, safe_prompt);
         std::snprintf(fields, sizeof(fields),
                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
                       job.id.c_str(),
                       static_cast<int>(name_of(st.reuse).size()), name_of(st.reuse).data(),
-                      st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
+                      safe_reused, safe_prompt - safe_reused, st.generated_tokens,
                       st.prefill_s, st.decode_s);
         log::emit("request", fields);
     } catch (const std::exception& e) {

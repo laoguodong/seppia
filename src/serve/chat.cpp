@@ -297,7 +297,7 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
           thinking_close_note_(std::move(options.thinking_close_note)),
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
-          swap_pool_(std::make_unique<SwapPool>(4)) {
+          cache_isolation_(options.cache_isolation), swap_pool_(std::make_unique<SwapPool>(4)) {
     if (thinking_answer_reserve_tokens_ < 0) {
         throw std::invalid_argument("thinking_answer_reserve_tokens must be >= 0");
     }
@@ -358,7 +358,8 @@ void ChatService::record_completed(const Job& job, std::string_view model_id, Ap
         metrics_.observe_tpot(stats.decode_s / static_cast<double>(output_tokens - 1));
     }
     const int in_tok = static_cast<int>(job.prompt_ids.size());
-    metrics_.record_tokens(model_id, in_tok, stats.reused_tokens, output_tokens, stats.reuse);
+    metrics_.record_tokens(model_id, in_tok, stats.reused_tokens, output_tokens, stats.reuse,
+                           stats.reuse_location);
     metrics_.record_request(model_id, protocol, stats.finish);
     if (stats.finish == FinishReason::cancelled) {
         metrics_.record_cancellation(model_id, job.cancel_reason());
@@ -382,6 +383,27 @@ void ChatService::record_completed(const Job& job, std::string_view model_id, Ap
     }
 }
 
+namespace {
+
+Json sampling_defaults_json(const Sampling& s) {
+    Json sd{
+        {"temperature", s.temperature},
+        {"top_p", s.top_p},
+        {"min_p", s.min_p},
+        {"presence_penalty", s.presence_penalty},
+        {"frequency_penalty", s.frequency_penalty},
+        {"repeat_penalty", s.repeat_penalty},
+    };
+    if (s.top_k.has_value()) {
+        sd["top_k"] = *s.top_k;
+    } else {
+        sd["top_k"] = nullptr;
+    }
+    return sd;
+}
+
+}  // namespace
+
 Json ChatService::model_card(const ModelSnapshot& snap) const {
     return Json{
         {"id", snap.id},
@@ -393,6 +415,7 @@ Json ChatService::model_card(const ModelSnapshot& snap) const {
         {"input_modalities",
          (image_options_.enabled && snap.has_vision) ? Json::array({"text", "image"})
                                                      : Json::array({"text"})},
+        {"sampling_defaults", sampling_defaults_json(sampling_defaults_)},
     };
 }
 
@@ -431,15 +454,21 @@ Json ChatService::health_json(bool is_ready, bool is_draining) const {
 }
 
 Json ChatService::live_stats_json() const {
+    Json out;
+    bool found = false;
     for (const ModelSnapshot& s : router_.list()) {
         if (s.state == ModelState::ready && s.live.has_value()) {
             LiveStats live = *s.live;
             if (!s.id.empty()) live.model_id = s.id;
             if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = s.max_model_len;
-            return stats_json(live, s.queue);
+            out = stats_json(live, s.queue);
+            found = true;
+            break;
         }
     }
-    return stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+    if (!found) out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+    out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
+    return out;
 }
 
 void ChatService::handle_count_tokens(
@@ -665,8 +694,8 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
         return;
     }
 
-    const uint64_t tenant_ns =
-        derive_tenant_ns(req.header("X-Seppia-Cache-Namespace"), presented_api_key);
+    const uint64_t tenant_ns = derive_tenant_ns(req.header("X-Seppia-Cache-Namespace"),
+                                                presented_api_key, cache_isolation_);
     ChatRequest parsed;
     if (!parse_protocol_request(acq.lease, protocol, body, handle, base_headers, parsed)) return;
 
@@ -887,7 +916,13 @@ struct ChatService::SseSession {
         if (!recorded) {
             recorded = true;
             GenerateStats cstats{};
-            if (auto st = job->try_stats()) cstats = *st;
+            if (auto st = job->try_stats()) {
+                cstats = *st;
+            } else {
+                cstats.prompt_tokens = static_cast<int>(job->prompt_ids.size());
+                cstats.reused_tokens = job->reused_tokens();
+                cstats.cache_created_tokens = job->cache_created_tokens();
+            }
             cstats.finish = FinishReason::cancelled;
             svc->record_completed(*job, lease->model_id, protocol, cstats, parser.num_tokens(),
                                   first_token_at, "cancelled");

@@ -67,6 +67,17 @@
       }
     },
     {
+      "name": "orin",
+      "inherits": "dev",
+      "displayName": "Jetson/DRIVE Orin (sm_87 SASS only, portable runtime, CLI only)",
+      "binaryDir": "${sourceDir}/build/orin",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "87-real",
+        "SEPPIA_PORTABLE_RUNTIME": "ON",
+        "SEPPIA_BUILD_TESTS": "OFF"
+      }
+    },
+    {
       "name": "release",
       "inherits": "dev",
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
@@ -126,6 +137,10 @@
     {
       "name": "sm121",
       "configurePreset": "sm121"
+    },
+    {
+      "name": "orin",
+      "configurePreset": "orin"
     },
     {
       "name": "release",

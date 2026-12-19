@@ -71,13 +71,13 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t
 using nvfp4::f32x8_to_e2m1x8;
 #endif
 
-template <WgemmMode k_mode>
+template <WgemmMode k_mode, bool k_nongated = false>
 __device__ __forceinline__ void flush_wgemm_smem_epilogue(const uint16_t* epi, int epi_stride,
                                                           int n, int pb, int n0, int tid,
                                                           int hidden, int inter, const RouteWork& w,
                                                           uint16_t* out) {
     __syncthreads();
-    if constexpr (k_mode == WgemmMode::up) {
+    if constexpr (k_mode == WgemmMode::up && !k_nongated) {
         (void)hidden;
         (void)w;
         const int c8 = (tid & 7) * 8;
@@ -85,6 +85,14 @@ __device__ __forceinline__ void flush_wgemm_smem_epilogue(const uint16_t* epi, i
             const uint4 v = *reinterpret_cast<const uint4*>(epi + r * epi_stride + c8);
             *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(pb + r) * inter + (n0 >> 1) +
                                       c8) = v;
+        }
+    } else if constexpr (k_mode == WgemmMode::up && k_nongated) {
+        (void)hidden;
+        (void)w;
+        const int c8 = (tid & 15) * 8;
+        for (int r = tid >> 4; r < n; r += 16) {
+            const uint4 v = *reinterpret_cast<const uint4*>(epi + r * epi_stride + c8);
+            *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(pb + r) * inter + n0 + c8) = v;
         }
     } else {
         (void)inter;
@@ -104,14 +112,15 @@ inline bool fast_smem_fits(const LaunchPolicy& policy, int smem_bytes) noexcept 
 }
 
 template <WgemmMode k_mode, bool k_allow_n_tail = false>
-inline int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag) {
+inline int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag,
+                           GateUpLayout layout = GateUpLayout::interleaved) {
     constexpr bool k_is_up = k_mode == WgemmMode::up;
     tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     SEPPIA_CHECK(tr == 32 || tr == 128, tag);
     const Shape& s = work.shape;
     SEPPIA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, tag);
     const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
-    const int ne = k_is_up ? 2 * s.inter : s.hidden;
+    const int ne = k_is_up ? w13_rows(layout, s.inter) : s.hidden;
     if constexpr (!k_allow_n_tail) {
         SEPPIA_CHECK((ne % k_tn) == 0, tag);
         return (ne / k_tn) * row_tiles;
@@ -286,7 +295,7 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                 const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                 if constexpr (k_mode == WgemmMode::up) {
                     out[static_cast<std::size_t>(pb + row) * inter + (n0 + cl) / 2] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, w.shape.swiglu_limit));
                 } else {
                     *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(dst) * hidden +
                                                  n0 + cl) = pack_bf16x2(c0, c1);
@@ -334,8 +343,9 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 const float u0 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half], xs);
                 const float g1 = maybe_scale<k_has_a_scales>(acc[mt][0][2 * half + 1], xs);
                 const float u1 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half + 1], xs);
-                const uint32_t packed = pack_bf16x2(swiglu_act<k_softcap>(g0, u0),
-                                                    swiglu_act<k_softcap>(g1, u1));
+                const uint32_t packed =
+                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
+                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
                 *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + warp * 8 + c * 2) = packed;
             } else if constexpr (k_is_up) {
 #pragma unroll
@@ -343,7 +353,7 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                     const float g0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
                     const float u0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
                     epi[row * k_epi_stride + warp * 8 + nt * 4 + c] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0));
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit));
                 }
             } else {
 #pragma unroll

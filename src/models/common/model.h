@@ -37,7 +37,7 @@ enum class ArchFamily : uint8_t {
     deepseek,
 };
 
-inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
+inline constexpr auto k_arch_family_names = std::array<std::pair<std::string_view, ArchFamily>, 7>{{
     {"unknown", ArchFamily::unknown},
     {"inkling2", ArchFamily::inkling2},
     {"qwen3", ArchFamily::qwen3},
@@ -45,7 +45,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"llama", ArchFamily::llama},
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
-});
+}};
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
     return lookup_name(k_arch_family_names, family);
@@ -70,11 +70,13 @@ struct RuntimeConfig {
     gpu::Profile profile{};
     weights::Policy policy{};
     gpu::MemoryPlan memory_plan{};
+    std::size_t vram_floor_bytes = 0;
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    bool allow_prompt_skip = true;
     bool enable_spec = false;
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
@@ -136,15 +138,23 @@ class ModelRuntime {
     virtual const gpu::Facts& facts() const noexcept = 0;
     virtual const gpu::Paths& paths() const noexcept = 0;
     virtual Stream stream() const noexcept = 0;
+    virtual void sync_pending_draft_prompt() noexcept {}
     virtual const edit::Plan& edit_plan() const noexcept = 0;
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
     virtual std::string_view family_name() const noexcept = 0;
+    virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
+    virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
     virtual int vocab_size() const noexcept = 0;
+    virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual kv::Format kv_format() const noexcept = 0;
+    virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
+        return kv::total_bytes(kv_format(), ctx_tokens, config());
+    }
     virtual bool has_vision() const noexcept = 0;
-    virtual int vision_tile_px() const noexcept { return 40; }
+    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }
     virtual bool has_width(int m) const noexcept = 0;
@@ -159,6 +169,9 @@ class ModelRuntime {
     virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual BatchSpec batch_spec() const noexcept { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
+    virtual void warm_batch_graphs(std::span<const int> /*slot_buckets*/,
+                                   std::span<const int> /*verify_row_buckets*/,
+                                   std::size_t /*vram_floor_bytes*/ = 0) {}
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         const BatchSpec spec = batch_spec();
         const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
@@ -187,6 +200,8 @@ class ModelRuntime {
     virtual void set_slot_modifiers(int32_t /*slot_id*/, const Sampling& /*sampling*/,
                                     std::span<const int32_t> /*history_tokens*/) {}
     virtual void copy_slot(SlotRef /*dst*/, SlotRef /*src*/) {}
+    virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
+                               std::span<const int32_t> /*src_pages*/) {}
     virtual SlotSampleResult sample_slot_logits(int32_t /*slot_id*/,
                                                 const SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/ = nullptr,
@@ -196,12 +211,15 @@ class ModelRuntime {
     virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }
     virtual std::size_t pack_pages(std::span<const int32_t> /*page_ids*/,
                                    std::optional<SlotRef> /*state_slot*/, void* /*dst_dev*/,
-                                   std::size_t /*dst_cap_bytes*/) {
+                                   std::size_t /*dst_cap_bytes*/,
+                                   std::size_t /*byte_offset*/ = 0,
+                                   Stream /*aux_stream*/ = nullptr) {
         return 0;
     }
     virtual void unpack_pages(std::span<const int32_t> /*page_ids*/,
                               std::optional<SlotRef> /*state_slot*/, const void* /*src_dev*/,
-                              std::size_t /*src_bytes*/) {}
+                              std::size_t /*src_bytes*/, std::size_t /*byte_offset*/ = 0,
+                              Stream /*aux_stream*/ = nullptr) {}
 
     virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
     virtual const float* run_step(int m) = 0;
@@ -210,7 +228,17 @@ class ModelRuntime {
     virtual const float* decode_logits(int32_t token, int position) = 0;
 
     virtual PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) = 0;
+    virtual std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
+                                                     draft::Drafter* drafter = nullptr) {
+        std::vector<PrefillResult> out;
+        out.reserve(reqs.size());
+        for (const PrefillRequest& req : reqs) {
+            out.push_back(prefill(req, drafter));
+        }
+        return out;
+    }
     virtual bool supports_logprobs() const noexcept { return false; }
+    virtual bool supports_paged_solo_spec() const noexcept { return false; }
 
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,

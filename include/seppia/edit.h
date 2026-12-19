@@ -22,12 +22,12 @@ enum class Kind : uint8_t {
     combined,
 };
 
-inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
+inline constexpr auto k_kind_names = std::array<std::pair<std::string_view, Kind>, 4>{{
     {"none", Kind::none},
     {"ablation", Kind::ablation},
     {"steer", Kind::steer},
     {"combined", Kind::combined},
-});
+}};
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 

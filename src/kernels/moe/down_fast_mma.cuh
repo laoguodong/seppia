@@ -413,7 +413,6 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     }
 }
 
-
 template <int kH, int kI, int kExperts, int k_fmt, bool Tree>
 inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                                   const Expert& expert, const float* conv_w, float* conv_state,
@@ -425,6 +424,19 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
 
+    if constexpr (k_fmt == 0) {
+        if (m > 1) {
+            dispatch_evict(evict_first, [&](auto evict_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_fused16_direct_kernel<kH, kI, kExperts, 0,
+                                                   std::decay_t<decltype(evict_c)>::value, Tree>,
+                    dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
+                    idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
+            });
+            return;
+        }
+    }
+
     dispatch_evict(evict_first, [&](auto evict_c) {
         if (m == 1) {
             if constexpr (k_fmt == 0) {
@@ -434,13 +446,13 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                         moe_down_m1_stream_nvfp4_kernel<kH, kI, 4,
                                                         std::decay_t<decltype(evict_c)>::value,
                                                         std::decay_t<decltype(pipe_c)>::value>,
-                        dim3(kH / 4), dim3(128), 0, stream, enable_pdl,
+                        dim3(kH / 4), dim3(128), 0, stream, false,
                         act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
                 });
             } else if constexpr (k_fmt == 1 && kI == 1152) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
-                    dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
+                    dim3(kH / 2), dim3(128), 0, stream, false, act, idx, wts, w, sc, conv_w,
                     conv_state, out, conv_hist));
             } else {
                 if constexpr (k_fmt == 2 && (kI % 512) == 0 && (kH % 4) == 0) {
@@ -489,57 +501,51 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                     moe_down_multi_stream_mxfp8_kernel<2304, 1152, 128,
                                                        std::decay_t<decltype(evict_c)>::value,
                                                        Tree>,
-                    dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, m, conv_w,
+                    dim3(kH / 2), dim3(128), 0, stream, false, act, idx, wts, w, sc, m, conv_w,
                     conv_state, out, conv_hist, tree_mask));
                 return;
             }
         }
 
-        auto launch_16 = [&](auto streamk_c, int grid_n, float* scr, uint32_t* cnt, int max_sh) {
-            const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
-            CUDA_CHECK(pdl_launch(
-                moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
-                                         std::decay_t<decltype(streamk_c)>::value,
-                                         std::decay_t<decltype(evict_c)>::value, Tree>,
-                dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc, wf,
-                m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
-        };
-
-        if (policy.sms > 0) {
-            const bool want_streamk = (policy.sms >= 100) || (m >= 5);
-            if (want_streamk) {
-                const int grid_n = std::max(D::k_down_tiles + 1, 2 * policy.sms);
-                const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
-                const std::size_t need_scratch_bytes =
-                    static_cast<std::size_t>(D::k_down_tiles) *
-                    static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
-                    static_cast<std::size_t>(k_tile) * sizeof(float);
-                const std::size_t need_counter_bytes =
-                    static_cast<std::size_t>(D::k_down_tiles) * sizeof(uint32_t);
-                if (ws.scratch != nullptr && ws.counters != nullptr &&
-                    ws.scratch_bytes >= need_scratch_bytes &&
-                    ws.counter_bytes >= need_counter_bytes) {
-                    launch_16(std::true_type{}, grid_n, static_cast<float*>(ws.scratch),
-                              ws.counters, max_sharers);
-                    return;
-                }
-            }
-            if constexpr (k_fmt == 0) {
+        if constexpr (k_fmt != 0) {
+            auto launch_16 = [&](auto streamk_c, int grid_n, float* scr, uint32_t* cnt, int max_sh) {
+                const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
                 CUDA_CHECK(pdl_launch(
-                    moe_down_fused16_direct_kernel<kH, kI, kExperts, 0,
-                                                   std::decay_t<decltype(evict_c)>::value, Tree>,
-                    dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
-                    idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
-            } else {
+                    moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
+                                             std::decay_t<decltype(streamk_c)>::value,
+                                             std::decay_t<decltype(evict_c)>::value, Tree>,
+                    dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
+                    wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
+            };
+
+            if (policy.sms > 0) {
+                const bool want_streamk = (policy.sms >= 100) || (m >= 5);
+                if (want_streamk) {
+                    const int grid_n = std::max(D::k_down_tiles + 1, 2 * policy.sms);
+                    const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
+                    const std::size_t need_scratch_bytes =
+                        static_cast<std::size_t>(D::k_down_tiles) *
+                        static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
+                        static_cast<std::size_t>(k_tile) * sizeof(float);
+                    const std::size_t need_counter_bytes =
+                        static_cast<std::size_t>(D::k_down_tiles) * sizeof(uint32_t);
+                    if (ws.scratch != nullptr && ws.counters != nullptr &&
+                        ws.scratch_bytes >= need_scratch_bytes &&
+                        ws.counter_bytes >= need_counter_bytes) {
+                        launch_16(std::true_type{}, grid_n, static_cast<float*>(ws.scratch),
+                                  ws.counters, max_sharers);
+                        return;
+                    }
+                }
                 launch_16(std::false_type{}, D::k_down_tiles, nullptr, nullptr, 1);
+                return;
             }
-            return;
+            CUDA_CHECK(pdl_launch(
+                moe_down_fused_compact_kernel<kH, kI, kExperts, k_fmt,
+                                              std::decay_t<decltype(evict_c)>::value, Tree>,
+                dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx,
+                wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
         }
-        CUDA_CHECK(pdl_launch(
-            moe_down_fused_compact_kernel<kH, kI, kExperts, k_fmt,
-                                          std::decay_t<decltype(evict_c)>::value, Tree>,
-            dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx,
-            wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
     });
 }
 

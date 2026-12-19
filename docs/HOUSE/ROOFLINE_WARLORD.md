@@ -9,6 +9,7 @@ Before tuning or signing off on a single kernel:
 2. Verify `nvidia-smi` reports `0%` GPU utilization and zero competing compute processes on the target device (wrap local runs in `sfumato-guard gpu`, and serialize RTX 3090 runs via `flock /tmp/seppia_3090_gpu.lock`).
 3. Measure live silicon ceilings on the exact target GPU and run `scripts/profile_nsys.sh` (verifying `cudaGraphLaunch > 0`, `decode_graph=ON`, `spec_graph=ON`, and zero `cudaDeviceSynchronize` stalls).
 4. Whenever any hot kernel sits below the **`90–95%` Empirical SOL** target, run `scripts/profile_ncu.sh -k <kernel_regex> -n 10 -- <cmd>` to inspect exact pipe saturation (`SM%`, `DRAM%`, `L2%`, `L1%`, `TC%`, `FMA%`, `XU%`, `LSU%`), occupancy, registers, and Top-2 warp stalls before rewriting PTX/tiles.
+5. **Rivals + Roofline + Paper Gate BEFORE Coding:** Before writing code for any performance or architecture rewrite, audit top public/leaderboard competing engines alongside live `nsys`/`ncu` roofline numbers so the design closes real structural gaps rather than guessing, and pass the parallel 3-Auditor paper gate (`AUDITOR_CODE_SIMPLICITY`, `AUDITOR_CODE_MAINTAINABILITY`, `AUDITOR_CODE_EXTENSIBILITY` all `>= 9.0 / 10`) before editing production files.
 
 ---
 
@@ -46,4 +47,10 @@ Violating any of these five laws is an immediate rejection.
   1. Higher Cold-L2 CUDA Graph SOL (or lower DRAM bytes moved via fusion).
   2. Measurable end-to-end `seppia bench` tok/s or TTFT gain (or zero regression when enabling a structural win) across all affected production workloads with `[seppia:perf]` gates green.
   3. Verified numerical parity via `seppia validate --compare-logits` (`top1 = 1.0`, `KL = 0` where algebraic, or strict KL/cos parity vs `main` BF16 baseline) and `tests/l0/kernels_bitlock.cpp`.
+- **Full-Workload Live Verification Proof:** Before merge, prove every production workload on idle target silicon — solo decode, concurrent batching, and long-context prefill/warm-TTFT — with **`0` `[seppia:perf:warn]` lines** (ensuring any disabled fast-path emits a loud warning rather than degrading silently), **`< 5 ms` post-decode stall**, and **zero quality loss** (`seppia validate --compare-logits` / perplexity parity).
+- **Mandatory 2-Min Real-Weight Smoke (Qwen4 / Kernel PRs):** Clear both `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` and `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` (`0` forbidden fallbacks, `0` live graph instantiations/storms, `<= 3%` per-category `ms/rnd` delta).
+- **Hard Kernel Concurrency & Arch Invariants:**
+  - Never share process-global mutable scratch (e.g. `q8_scratch_for_current_device()`) across concurrent CUDA streams (`main_stream` vs `aux_stream`/`bg_stream`).
+  - Never compute worklist slot indices via `atomicAdd` independently across multiple CTAs (single-CTA worklist or deterministic rank only).
+  - Gate `ld.relaxed.gpu.global` (`pdl_load_gpu_relaxed_*`) strictly on `__CUDA_ARCH__ >= 900` — never emit `LDG.E.STRONG.GPU` L1-bypassing loads on `sm_86`/`sm_89` inside inner MMA loops.
 - Never keep clever PTX, extra template instantiations, or complex launch heuristics that fail to beat baseline empirically. Revert immediately.

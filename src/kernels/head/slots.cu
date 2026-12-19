@@ -23,16 +23,6 @@ __device__ __forceinline__ bool bitmask_allows(const uint32_t* bm_row, int v) {
     return ((bm_row[v >> 5] >> (v & 31)) & 1u) != 0u;
 }
 
-__device__ __forceinline__ unsigned long long slot_fixed_mass(float p) {
-    return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
-}
-
-__device__ __forceinline__ uint32_t slot_min_p_key(float zmax, float min_p) {
-    if (min_p <= 0.0f) return 0u;
-    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
-    return float_order_key(min_z);
-}
-
 __device__ uint32_t slot_kth_key(const float* row, const uint32_t* bm_row, int vocab,
                                  float softcap, float inv_softcap, float inv_t, int k,
                                  SlotSingleSelect& s) {
@@ -79,7 +69,7 @@ __device__ uint32_t slot_top_p_key(const float* row, const uint32_t* bm_row, int
             const float z = transform_logit(x, softcap, inv_softcap, inv_t);
             const uint32_t key = float_order_key(z);
             if (key >= kth && (key & mask) == prefix) {
-                const unsigned long long q = slot_fixed_mass(expf(z - zmax) * inv_sum);
+                const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
                 if (q != 0ULL) atomicAdd(&s.mass[(key >> shift) & 255u], q);
             }
         }
@@ -181,7 +171,7 @@ __device__ void sample_one_row_device(const float* __restrict__ row, const uint3
         (top_k > 0 && top_k < vocab)
             ? slot_kth_key(row, bm_row, vocab, softcap, inv_softcap, inv_t, top_k, sel)
             : 0u;
-    const uint32_t min_thr = slot_min_p_key(zmax, ss.params.min_p);
+    const uint32_t min_thr = min_p_order_key(zmax, ss.params.min_p);
     uint32_t thr = max(kth, min_thr);
 
     if (ss.params.top_p < 1.0f) {
@@ -268,6 +258,7 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
                            int64_t stride, const SlotInput* __restrict__ slots,
                            const SlotSampling* __restrict__ sampling,
                            const uint32_t* __restrict__ bitmasks, int bitmask_stride_words,
+                           const TreeSpec* __restrict__ slot_trees,
                            int32_t* __restrict__ row_tokens, uint8_t* __restrict__ row_errors) {
     __shared__ Reduce red;
     __shared__ SlotSingleSelect sel;
@@ -282,7 +273,10 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
         const int r1 = r0 + 1 + si.draft_tokens;
         if (r >= r0 && r < r1) {
             owner = b;
-            step_off = r - r0;
+            const int dt = r - r0;
+            step_off = (slot_trees != nullptr && dt < k_max_tree_nodes)
+                           ? static_cast<int>(slot_trees[b].depth[dt])
+                           : dt;
             break;
         }
     }
@@ -309,52 +303,481 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
     }
 }
 
+template <bool FromArgmax>
 __global__ void __launch_bounds__(64)
 verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __restrict__ slots,
+                             const SlotSampling* __restrict__ sampling,
                              const int32_t* __restrict__ draft_tokens,
+                             const TreeSpec* __restrict__ slot_trees,
                              const int32_t* __restrict__ row_tokens,
                              const uint8_t* __restrict__ row_errors,
                              int32_t* __restrict__ out_tokens,
                              int32_t* __restrict__ out_accepted,
-                             SlotError* __restrict__ out_errors) {
+                             SlotError* __restrict__ out_errors,
+                             SlotTreeCommit* __restrict__ out_commits) {
     const int b = static_cast<int>(threadIdx.x);
     if (b >= bucket_slots) return;
     const SlotInput si = slots[b];
     if (si.slot_id < 0) {
         out_accepted[b] = 0;
         out_errors[b] = SlotError::none;
+        if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
         return;
     }
 
     const int r0 = si.offset_rows;
-    const int d_cnt = si.draft_tokens > 0 ? si.draft_tokens : 0;
+    const int draft_count = si.draft_tokens > 0 ? si.draft_tokens : 0;
     const int draft_base = r0 - b;
+    const int32_t forced_id = FromArgmax ? sampling[b].forced_token_id : -1;
 
-    for (int j = 0; j <= d_cnt; ++j) {
-        if (row_errors[r0 + j] != 0u) {
-            out_errors[b] = SlotError::invalid_logits;
-            out_accepted[b] = 0;
-            out_tokens[r0] = -1;
-            return;
+    if (slot_trees != nullptr) {
+        const TreeSpec& ts = slot_trees[b];
+        const int n_nodes = max(1, min(ts.num_nodes, min(1 + draft_count, k_max_tree_nodes)));
+        uint64_t path_u64 = 0ULL;
+        out_errors[b] = SlotError::none;
+        int cur = 0;
+        int emitted = 0;
+        while (cur >= 0 && cur < n_nodes && emitted < n_nodes) {
+            if constexpr (!FromArgmax) {
+                if (row_errors[r0 + cur] != 0u) {
+                    out_errors[b] = SlotError::invalid_logits;
+                    out_accepted[b] = 0;
+                    out_tokens[r0] = -1;
+                    if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                    return;
+                }
+            }
+            const int32_t target_id =
+                (FromArgmax && emitted == 0 && forced_id >= 0) ? forced_id : row_tokens[r0 + cur];
+            if constexpr (FromArgmax) {
+                if (target_id < 0 || target_id >= vocab) {
+                    out_errors[b] = SlotError::invalid_logits;
+                    out_accepted[b] = 0;
+                    out_tokens[r0] = -1;
+                    if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                    return;
+                }
+            }
+            path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (emitted * 8));
+            out_tokens[r0 + emitted] = target_id;
+            ++emitted;
+            int next_c = -1;
+            uint32_t cm = static_cast<uint32_t>(ts.child_mask[cur]);
+            while (cm != 0u) {
+                const int c = __ffs(static_cast<int>(cm)) - 1;
+                cm &= (cm - 1u);
+                if (c > cur && c < n_nodes && ts.tokens[c] == target_id) {
+                    next_c = c;
+                    break;
+                }
+            }
+            if (next_c < 0) break;
+            cur = next_c;
+        }
+        out_accepted[b] = emitted;
+        if (out_commits != nullptr) {
+            out_commits[b].count = static_cast<int8_t>(emitted);
+#pragma unroll
+            for (int j = 0; j < k_max_tree_nodes; ++j) {
+                out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
+            }
+        }
+        return;
+    }
+
+    if constexpr (!FromArgmax) {
+        for (int j = 0; j <= draft_count; ++j) {
+            if (row_errors[r0 + j] != 0u) {
+                out_errors[b] = SlotError::invalid_logits;
+                out_accepted[b] = 0;
+                out_tokens[r0] = -1;
+                if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                return;
+            }
         }
     }
 
     out_errors[b] = SlotError::none;
     int emitted = 0;
-    for (int j = 0; j <= d_cnt; ++j) {
-        const int32_t tgt = row_tokens[r0 + j];
-        out_tokens[r0 + j] = tgt;
+    for (int j = 0; j <= draft_count; ++j) {
+        const int32_t target_id =
+            (FromArgmax && j == 0 && forced_id >= 0) ? forced_id : row_tokens[r0 + j];
+        if constexpr (FromArgmax) {
+            if (target_id < 0 || target_id >= vocab) {
+                out_errors[b] = SlotError::invalid_logits;
+                out_accepted[b] = 0;
+                out_tokens[r0] = -1;
+                if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                return;
+            }
+        }
+        out_tokens[r0 + j] = target_id;
         emitted = j + 1;
-        if (j < d_cnt) {
+        if (j < draft_count) {
             const int32_t draft_id =
                 draft_tokens != nullptr ? draft_tokens[draft_base + j] : -1;
-            if (draft_id < 0 || draft_id >= vocab || draft_id != tgt) break;
+            if (draft_id < 0 || draft_id >= vocab || draft_id != target_id) break;
         }
     }
     out_accepted[b] = emitted;
+    if (out_commits != nullptr) {
+        const int cnt = min(emitted, k_max_tree_nodes);
+        out_commits[b].count = static_cast<int8_t>(cnt);
+#pragma unroll
+        for (int j = 0; j < k_max_tree_nodes; ++j) {
+            out_commits[b].path[j] = (j < cnt) ? static_cast<int8_t>(j) : int8_t{0};
+        }
+    }
+}
+
+__device__ __forceinline__ float penalize_logit_slot(float z, int count, float presence,
+                                                     float frequency, float repeat) {
+    if (repeat != 1.0f) {
+        z = z > 0.0f ? (z / repeat) : (z * repeat);
+    }
+    if (frequency != 0.0f) z -= frequency * static_cast<float>(count);
+    if (presence != 0.0f) z -= presence;
+    return z;
+}
+
+__global__ void __launch_bounds__(256)
+apply_penalties_slots_kernel(float* __restrict__ logits, int vocab, int64_t stride,
+                             const SlotInput* __restrict__ slots,
+                             const SlotModifierDesc* __restrict__ mods,
+                             const int32_t* __restrict__ draft_tokens) {
+    const int b = static_cast<int>(blockIdx.y);
+    const SlotInput si = slots[b];
+    if (si.slot_id < 0) return;
+    const SlotModifierDesc md = mods[b];
+    if (!md.has_penalties || md.counts_dev == nullptr) return;
+    const int v = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (v >= vocab) return;
+
+    const int rows = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    int c = static_cast<int>(md.counts_dev[v]);
+    float* base = logits + static_cast<int64_t>(si.offset_rows) * stride + v;
+    if (rows == 1) {
+        if (c > 0) {
+            *base = penalize_logit_slot(*base, c, md.penalties.presence, md.penalties.frequency,
+                                        md.penalties.repeat);
+        }
+        return;
+    }
+
+    const int32_t* dptr =
+        (draft_tokens != nullptr && si.draft_tokens > 0) ? (draft_tokens + (si.offset_rows - b)) : nullptr;
+    bool any_match = false;
+    if (dptr != nullptr) {
+        for (int j = 0; j < rows - 1; ++j) {
+            if (__ldg(dptr + j) == v) {
+                any_match = true;
+                break;
+            }
+        }
+    }
+    if (c == 0 && !any_match) return;
+    for (int r = 0; r < rows; ++r) {
+        if (r > 0 && dptr != nullptr && __ldg(dptr + (r - 1)) == v) ++c;
+        if (c > 0) {
+            float* cell = base + static_cast<int64_t>(r) * stride;
+            *cell = penalize_logit_slot(*cell, c, md.penalties.presence, md.penalties.frequency,
+                                        md.penalties.repeat);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+apply_logit_bias_slots_kernel(float* __restrict__ logits, int vocab, int64_t stride,
+                              const SlotInput* __restrict__ slots,
+                              const SlotModifierDesc* __restrict__ mods) {
+    const int b = static_cast<int>(blockIdx.y);
+    const SlotInput si = slots[b];
+    if (si.slot_id < 0) return;
+    const SlotModifierDesc md = mods[b];
+    const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (idx >= md.num_biases || md.bias_ids_dev == nullptr || md.bias_vals_dev == nullptr) return;
+    const int32_t tok = md.bias_ids_dev[idx];
+    if (tok < 0 || tok >= vocab) return;
+    const float bias = md.bias_vals_dev[idx];
+    if (bias == 0.0f) return;
+    const int rows = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    for (int r = 0; r < rows; ++r) {
+        atomicAdd(logits + static_cast<int64_t>(si.offset_rows + r) * stride + tok, bias);
+    }
+}
+
+__global__ void __launch_bounds__(32)
+verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
+                                 const float* __restrict__ topk_vals, int top_k, int vocab,
+                                 const SlotInput* __restrict__ slots,
+                                 const SlotSampling* __restrict__ sampling,
+                                 const int32_t* __restrict__ draft_tokens,
+                                 const TreeSpec* __restrict__ slot_trees,
+                                 int32_t* __restrict__ out_tokens,
+                                 int32_t* __restrict__ out_accepted,
+                                 SlotError* __restrict__ out_errors,
+                                 SlotTreeCommit* __restrict__ out_commits) {
+    __shared__ float sm_z[k_max_pruned_topk];
+    __shared__ float sm_w[k_max_pruned_topk];
+    __shared__ int sm_cut;
+
+    const int b = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const SlotInput si = slots[b];
+    if (si.slot_id < 0) {
+        if (lane == 0) {
+            out_accepted[b] = 0;
+            out_errors[b] = SlotError::none;
+            if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+        }
+        return;
+    }
+
+    const SlotSampling ss = sampling[b];
+    const int r0 = si.offset_rows;
+    const int d_cnt = si.draft_tokens > 0 ? si.draft_tokens : 0;
+    const int draft_base = r0 - b;
+    const bool use_tree = (slot_trees != nullptr);
+    const int n_nodes =
+        use_tree ? max(1, min(slot_trees[b].num_nodes, min(1 + d_cnt, k_max_tree_nodes)))
+                 : (1 + d_cnt);
+    const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
+    const float softcap = ss.params.softcap;
+    const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+    const float inv_t = greedy ? 1.0f : (1.0f / ss.params.temperature);
+    const int eff_k =
+        (ss.params.top_k > 0 && ss.params.top_k < top_k) ? ss.params.top_k : top_k;
+    const unsigned long long seed = static_cast<unsigned long long>(ss.rng_seed);
+
+    int emitted = 0;
+    int cur = 0;
+    uint64_t path_u64 = 0ULL;
+    SlotError final_err = SlotError::none;
+
+    for (int j = 0; j < n_nodes; ++j) {
+        int32_t tgt = -1;
+        SlotError row_err = SlotError::none;
+
+        if (j == 0 && ss.forced_token_id >= 0) {
+            tgt = ss.forced_token_id;
+        } else {
+            const std::size_t row_off =
+                static_cast<std::size_t>(r0 + cur) * static_cast<std::size_t>(top_k);
+            const int c0 = lane;
+            const int c1 = lane + 32;
+            const bool v0 = (c0 < eff_k);
+            const bool v1 = (c1 < eff_k);
+            const int32_t id0 = v0 ? topk_ids[row_off + c0] : INT_MAX;
+            const int32_t id1 = v1 ? topk_ids[row_off + c1] : INT_MAX;
+            const float x0 = v0 ? topk_vals[row_off + c0] : -CUDART_INF_F;
+            const float x1 = v1 ? topk_vals[row_off + c1] : -CUDART_INF_F;
+            const bool bad = (v0 && (isnan(x0) || (isinf(x0) && x0 > 0.0f))) ||
+                             (v1 && (isnan(x1) || (isinf(x1) && x1 > 0.0f)));
+            if (__any_sync(0xFFFFFFFFu, bad)) {
+                row_err = SlotError::invalid_logits;
+            } else if (greedy) {
+                float bv = -CUDART_INF_F;
+                int bi = INT_MAX;
+                if (v0) {
+                    const float z0 = transform_logit(x0, softcap, inv_softcap, 1.0f);
+                    if (z0 > -CUDART_INF_F) update_best(z0, id0, bv, bi);
+                }
+                if (v1) {
+                    const float z1 = transform_logit(x1, softcap, inv_softcap, 1.0f);
+                    if (z1 > -CUDART_INF_F) update_best(z1, id1, bv, bi);
+                }
+                warp_argmax(bv, bi);
+                tgt = (bi == INT_MAX) ? -1 : bi;
+                if (tgt < 0 || tgt >= vocab) row_err = SlotError::invalid_logits;
+            } else {
+                const float z0 = v0 ? transform_logit(x0, softcap, inv_softcap, inv_t) : -CUDART_INF_F;
+                const float z1 = v1 ? transform_logit(x1, softcap, inv_softcap, inv_t) : -CUDART_INF_F;
+                float zmax = fmaxf(z0, z1);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    zmax = fmaxf(zmax, __shfl_xor_sync(0xFFFFFFFFu, zmax, off));
+                }
+                if (!(zmax > -CUDART_INF_F) || !isfinite(zmax)) {
+                    row_err = SlotError::invalid_logits;
+                } else {
+                    const uint32_t min_thr = min_p_order_key(zmax, ss.params.min_p);
+                    uint32_t thr = min_thr;
+                    if (ss.params.top_p < 1.0f) {
+                        const float w0 = (v0 && z0 > -CUDART_INF_F) ? expf(z0 - zmax) : 0.0f;
+                        const float w1 = (v1 && z1 > -CUDART_INF_F) ? expf(z1 - zmax) : 0.0f;
+                        float sum = w0 + w1;
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) {
+                            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+                        }
+                        if (v0) {
+                            sm_z[c0] = z0;
+                            sm_w[c0] = w0;
+                        }
+                        if (v1) {
+                            sm_z[c1] = z1;
+                            sm_w[c1] = w1;
+                        }
+                        __syncwarp();
+                        if (lane == 0) {
+                            int cut = eff_k - 1;
+                            if (sum > 0.0f && isfinite(sum)) {
+                                const float inv_sum = 1.0f / sum;
+                                float cum = 0.0f;
+                                for (int i = 0; i < eff_k; ++i) {
+                                    cum += sm_w[i] * inv_sum;
+                                    if (cum >= ss.params.top_p) {
+                                        cut = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            sm_cut = cut;
+                        }
+                        __syncwarp();
+                        const uint32_t p_thr = float_order_key(sm_z[sm_cut]);
+                        if (p_thr > thr) thr = p_thr;
+                    }
+
+                    const unsigned long long counter =
+                        static_cast<unsigned long long>(ss.rng_counter) +
+                        static_cast<unsigned long long>(j);
+                    float bv = -CUDART_INF_F;
+                    int bi = INT_MAX;
+                    if (v0 && z0 > -CUDART_INF_F && float_order_key(z0) >= thr) {
+                        const float sc =
+                            __fadd_rn(z0, gumbel(seed, counter, 0u, static_cast<uint32_t>(id0)));
+                        update_best(sc, id0, bv, bi);
+                    }
+                    if (v1 && z1 > -CUDART_INF_F && float_order_key(z1) >= thr) {
+                        const float sc =
+                            __fadd_rn(z1, gumbel(seed, counter, 0u, static_cast<uint32_t>(id1)));
+                        update_best(sc, id1, bv, bi);
+                    }
+                    warp_argmax(bv, bi);
+                    tgt = (bi == INT_MAX) ? -1 : bi;
+                    if (tgt < 0 || tgt >= vocab) row_err = SlotError::invalid_logits;
+                }
+            }
+        }
+
+        if (row_err != SlotError::none) {
+            final_err = row_err;
+            break;
+        }
+
+        int next_cur = -1;
+        if (lane == 0) {
+            out_tokens[r0 + j] = tgt;
+            if (j < k_max_tree_nodes) {
+                path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (j * 8));
+            }
+            emitted = j + 1;
+            if (use_tree) {
+                uint32_t cm = static_cast<uint32_t>(slot_trees[b].child_mask[cur]);
+                while (cm != 0u) {
+                    const int c = __ffs(static_cast<int>(cm)) - 1;
+                    cm &= (cm - 1u);
+                    if (c > cur && c < n_nodes && slot_trees[b].tokens[c] == tgt) {
+                        next_cur = c;
+                        break;
+                    }
+                }
+            } else if (j < d_cnt) {
+                const int32_t draft_id =
+                    draft_tokens != nullptr ? draft_tokens[draft_base + j] : -1;
+                if (draft_id >= 0 && draft_id < vocab && draft_id == tgt) {
+                    next_cur = j + 1;
+                }
+            }
+        }
+        next_cur = __shfl_sync(0xFFFFFFFFu, next_cur, 0);
+        if (next_cur < 0) break;
+        cur = next_cur;
+    }
+
+    if (lane == 0) {
+        out_errors[b] = final_err;
+        if (final_err != SlotError::none) {
+            out_accepted[b] = 0;
+            out_tokens[r0] = -1;
+            if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+        } else {
+            out_accepted[b] = emitted;
+            if (out_commits != nullptr) {
+                out_commits[b].count = static_cast<int8_t>(min(emitted, k_max_tree_nodes));
+#pragma unroll
+                for (int j = 0; j < k_max_tree_nodes; ++j) {
+                    out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
+
+void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
+                                int64_t logits_stride_elems, const SlotInput* slots_dev,
+                                const SlotModifierDesc* modifiers_dev,
+                                const int32_t* draft_tokens_dev, Stream stream) {
+    SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots,
+                 "head::apply_slot_modifiers_slots: bucket_slots out of range");
+    SEPPIA_CHECK(vocab > 0 && logits_stride_elems >= vocab,
+                 "head::apply_slot_modifiers_slots: invalid vocab or stride");
+    SEPPIA_CHECK(logits_dev != nullptr && slots_dev != nullptr && modifiers_dev != nullptr,
+                 "head::apply_slot_modifiers_slots: null pointer");
+    const dim3 pgrid(static_cast<unsigned>(math::ceil_div(vocab, 256)),
+                     static_cast<unsigned>(bucket_slots));
+    apply_penalties_slots_kernel<<<pgrid, 256, 0, stream>>>(logits_dev, vocab, logits_stride_elems,
+                                                            slots_dev, modifiers_dev,
+                                                            draft_tokens_dev);
+    CUDA_CHECK(cudaGetLastError());
+    constexpr int k_max_slot_logit_bias = 1024;
+    const dim3 bgrid(static_cast<unsigned>(math::ceil_div(k_max_slot_logit_bias, 128)),
+                     static_cast<unsigned>(bucket_slots));
+    apply_logit_bias_slots_kernel<<<bgrid, 128, 0, stream>>>(logits_dev, vocab, logits_stride_elems,
+                                                             slots_dev, modifiers_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_slots, int vocab,
+                                 const SlotInput* slots_dev, const SlotSampling* sampling_dev,
+                                 const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
+                                 int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                                 Stream stream, const TreeSpec* slot_trees_dev,
+                                 SlotTreeCommit* out_commits_dev) {
+    SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots && vocab > 0,
+                 "head::verify_coupled_argmax_slots: invalid dimensions");
+    SEPPIA_CHECK(target_argmax_dev != nullptr && slots_dev != nullptr && sampling_dev != nullptr &&
+                     out_tokens_dev != nullptr && out_accepted_dev != nullptr &&
+                     out_errors_dev != nullptr,
+                 "head::verify_coupled_argmax_slots: null pointer");
+    verify_coupled_commit_kernel<true><<<1, 64, 0, stream>>>(
+        bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev, slot_trees_dev,
+        target_argmax_dev, nullptr, out_tokens_dev, out_accepted_dev, out_errors_dev,
+        out_commits_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                               int bucket_slots, int vocab, const SlotInput* slots_dev,
+                               const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
+                               int32_t* out_tokens_dev, int32_t* out_accepted_dev,
+                               SlotError* out_errors_dev, Stream stream,
+                               const TreeSpec* slot_trees_dev, SlotTreeCommit* out_commits_dev) {
+    SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots && vocab > 0 &&
+                     top_k >= 1 && top_k <= k_max_pruned_topk,
+                 "head::verify_coupled_topk_slots: invalid dimensions");
+    SEPPIA_CHECK(topk_ids_dev != nullptr && topk_vals_dev != nullptr && slots_dev != nullptr &&
+                     sampling_dev != nullptr && out_tokens_dev != nullptr &&
+                     out_accepted_dev != nullptr && out_errors_dev != nullptr,
+                 "head::verify_coupled_topk_slots: null pointer");
+    verify_coupled_topk_slots_kernel<<<static_cast<unsigned>(bucket_slots), 32, 0, stream>>>(
+        topk_ids_dev, topk_vals_dev, top_k, vocab, slots_dev, sampling_dev, draft_tokens_dev,
+        slot_trees_dev, out_tokens_dev, out_accepted_dev, out_errors_dev, out_commits_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t logits_stride_elems,
                   const SlotInput* slots_dev, const SlotSampling* sampling_dev,
@@ -381,7 +804,8 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                     const uint32_t* bitmasks_dev, int bitmask_stride_words, int32_t* out_tokens_dev,
                     int32_t* out_accepted_dev, SlotError* out_errors_dev, const Workspace& ws,
-                    Stream stream) {
+                    Stream stream, const TreeSpec* slot_trees_dev,
+                    SlotTreeCommit* out_commits_dev) {
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots,
                  "head::verify_coupled: bucket_slots out of range");
     SEPPIA_CHECK(total_rows >= 1 && total_rows <= k_max_spec_verify_rows,
@@ -399,12 +823,12 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
 
     verify_coupled_rows_kernel<<<static_cast<unsigned>(total_rows), k_block, 0, stream>>>(
         logits_dev, bucket_slots, vocab, logits_stride_elems, slots_dev, sampling_dev, bitmasks_dev,
-        bitmask_stride_words, row_tokens, row_errors);
+        bitmask_stride_words, slot_trees_dev, row_tokens, row_errors);
     CUDA_CHECK(cudaGetLastError());
 
-    verify_coupled_commit_kernel<<<1, 64, 0, stream>>>(
-        bucket_slots, vocab, slots_dev, draft_tokens_dev, row_tokens, row_errors, out_tokens_dev,
-        out_accepted_dev, out_errors_dev);
+    verify_coupled_commit_kernel<false><<<1, 64, 0, stream>>>(
+        bucket_slots, vocab, slots_dev, nullptr, draft_tokens_dev, slot_trees_dev, row_tokens,
+        row_errors, out_tokens_dev, out_accepted_dev, out_errors_dev, out_commits_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

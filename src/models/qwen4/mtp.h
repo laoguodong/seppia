@@ -213,8 +213,10 @@ class MtpDrafter final : public draft::Drafter {
     cuda::Arena kv_arena_;
     void* kv_k_ = nullptr;
     void* kv_v_ = nullptr;
+    void* kv_aux_ = nullptr;
     std::size_t kv_k_bytes_ = 0;
     std::size_t kv_v_bytes_ = 0;
+    std::size_t kv_aux_bytes_ = 0;
 
     cuda::Arena fixed_arena_;
     __nv_bfloat16* dev_hc_cur_ = nullptr;
@@ -234,6 +236,8 @@ class MtpDrafter final : public draft::Drafter {
     cuda::Arena scratch_arena_;
 
     cuda::PinnedHost io_pinned_;
+    cuda::Event tok_stage_done_;
+    bool tok_stage_in_flight_ = false;
     int32_t* host_tok_stage_ = nullptr;
     MtpStepStage* host_step_stage_ = nullptr;
     int32_t* host_override_stage_ = nullptr;
@@ -254,6 +258,7 @@ class MtpDrafter final : public draft::Drafter {
     struct SlotState {
         void* kv_k = nullptr;
         void* kv_v = nullptr;
+        void* kv_aux = nullptr;
         __nv_bfloat16* pending_hc = nullptr;
         MtpWindow window{};
         int pending_hc_pos = -1;

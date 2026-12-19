@@ -104,36 +104,58 @@ struct GraphStats : Gate {
 
 inline constexpr std::size_t k_max_perf_note_tags = 64;
 
-struct EnginePerf {
-    GraphStats decode_graph;
-    GraphStats spec_graph;
-    Gate l2_hints;
-    Gate prefill_gemm_pin;
-    Gate sliding_l2_split;
-    Gate moe_mma;
-    mutable std::mutex fallback_mu;
-    std::unordered_map<std::string, uint64_t> fallback_counts;
-
-    void record_fallback(std::string_view tag, uint64_t delta = 1);
-    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
-};
-
-static_assert(!std::is_polymorphic_v<Gate>);
-static_assert(!std::is_polymorphic_v<GraphStats>);
-static_assert(!std::is_polymorphic_v<EnginePerf>);
-
 struct NoteEntry {
     std::string tag;
     std::size_t count = 0;
     std::string reason;
     bool persist = false;
+    bool already_counted = false;
 };
+
+class RequestScope;
+
+struct EnginePerf {
+    GraphStats decode_graph;
+    GraphStats spec_graph;
+    GraphStats mega_graph;
+    GraphStats wide_suffix;
+    GraphStats batch_tree;
+    Gate l2_hints;
+    Gate l2_persist;
+    Gate prefill_gemm_pin;
+    Gate sliding_l2_split;
+    Gate moe_mma;
+    mutable std::mutex fallback_mu;
+    std::unordered_map<std::string, uint64_t> fallback_counts;
+    std::vector<NoteEntry> pending_worker_notes;
+    int dropped_worker_notes = 0;
+
+    void record_fallback(std::string_view tag, uint64_t delta = 1);
+    void record_worker_note(const char* tag, const char* reason);
+    void drain_worker_notes(RequestScope& dst);
+    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
+};
+
+struct ScopedGraph {
+    int captures = 0;
+    int replays = 0;
+    bool seen = false;
+    bool off = false;
+    bool warn_off = false;
+    std::string off_reason;
+};
+
+static_assert(!std::is_polymorphic_v<Gate>);
+static_assert(!std::is_polymorphic_v<GraphStats>);
+static_assert(!std::is_polymorphic_v<EnginePerf>);
+static_assert(!std::is_polymorphic_v<ScopedGraph>);
 
 class RequestScope {
   public:
     static constexpr int k_max_notes = 16;
 
-    explicit RequestScope(EnginePerf* engine_perf_in = nullptr) noexcept;
+    explicit RequestScope(EnginePerf* engine_perf_in = nullptr,
+                          bool forward_notes_to_engine_in = false) noexcept;
     ~RequestScope() noexcept;
 
     RequestScope(const RequestScope&) = delete;
@@ -143,12 +165,15 @@ class RequestScope {
 
     static RequestScope* current() noexcept;
 
-    void record_note(const char* tag, const char* reason);
+    void record_note(const char* tag, const char* reason, std::size_t delta = 1,
+                     bool already_counted = false);
 
     EnginePerf* engine_perf = nullptr;
+    bool forward_notes_to_engine = false;
     std::array<NoteEntry, k_max_notes> notes{};
     int note_count = 0;
     int dropped_notes = 0;
+    int dropped_counted_notes = 0;
     int decode_captures = 0;
     int decode_replays = 0;
     bool decode_seen = false;
@@ -161,6 +186,9 @@ class RequestScope {
     bool spec_off = false;
     bool spec_warn_off = false;
     std::string spec_off_reason;
+    ScopedGraph mega_graph;
+    ScopedGraph wide_suffix;
+    ScopedGraph batch_tree;
 
   private:
     RequestScope* prev_ = nullptr;
@@ -170,6 +198,8 @@ using Sink = std::function<void(const struct Summary&)>;
 
 void set_sink(Sink sink);
 void set_console_echo(bool enabled);
+void set_strict_fastpath(bool enabled) noexcept;
+bool strict_fastpath() noexcept;
 
 struct Summary {
     std::string_view kv_format = "unknown";
@@ -189,7 +219,11 @@ struct Summary {
 struct State {
     GraphStats decode_graph;
     GraphStats spec_graph;
+    GraphStats mega_graph;
+    GraphStats wide_suffix;
+    GraphStats batch_tree;
     Gate l2_hints;
+    Gate l2_persist;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
@@ -198,6 +232,21 @@ struct State {
 
     void reset();
     void reset_request();
+    void record_mega_graph(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_mega_graph(bool active, const char* off_reason, bool is_warn = false) {
+        record_mega_graph(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                          is_warn);
+    }
+    void record_wide_suffix(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_wide_suffix(bool active, const char* off_reason, bool is_warn = false) {
+        record_wide_suffix(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                           is_warn);
+    }
+    void record_batch_tree(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_batch_tree(bool active, const char* off_reason, bool is_warn = false) {
+        record_batch_tree(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                          is_warn);
+    }
     void note(const char* tag, const char* reason);
     void note_engine(const char* tag, const char* reason);
     std::size_t engine_note_count(std::string_view tag) const;

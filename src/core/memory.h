@@ -193,6 +193,8 @@ PinCheckResult check_pin_headroom_with_trim(std::size_t span_bytes, std::size_t 
 
 }  // namespace detail
 
+bool is_integrated(int device = -1) noexcept;
+
 std::optional<PinnedHost> try_pin(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes,
                                   std::string* error_out = nullptr,

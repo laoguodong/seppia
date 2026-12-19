@@ -14,6 +14,7 @@ namespace seppia::kernels::head {
 
 inline constexpr int k_fast_parts = 256;
 inline constexpr int k_fast_max_rows = 8;
+inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_max_rows = k_max_spec_verify_rows;
 inline constexpr int k_residual_span = 1024;
 inline constexpr int k_max_residual_blocks = 512;
@@ -241,7 +242,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
-                   const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
+                   const ::seppia::draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
 
@@ -271,7 +272,7 @@ void apply_logit_bias(float* logits, const int32_t* bias_ids, const float* bias_
 void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_tokens, int delta,
                          int vocab, Stream stream);
 
-void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
+void verify_accept_greedy(const int32_t* target_argmax, int m, const ::seppia::draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
 
 void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
@@ -286,7 +287,7 @@ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int 
                  const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
 
 void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
-                        const draft::Proposal& proposal, const SamplingParams& params,
+                        const ::seppia::draft::Proposal& proposal, const SamplingParams& params,
                         SamplerRng& rng, AcceptResult* out, Stream stream);
 
 void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,
@@ -297,6 +298,37 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
                              const TreeSpec* tree_spec, const SamplingParams& params,
                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
                              TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
+
+struct SlotModifierDesc {
+    const uint32_t* counts_dev = nullptr;
+    const int32_t* bias_ids_dev = nullptr;
+    const float* bias_vals_dev = nullptr;
+    PenaltyParams penalties{};
+    int32_t num_biases = 0;
+    bool has_penalties = false;
+};
+static_assert(std::is_trivially_copyable_v<SlotModifierDesc>);
+static_assert(!std::is_polymorphic_v<SlotModifierDesc>);
+
+void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
+                                int64_t logits_stride_elems, const SlotInput* slots_dev,
+                                const SlotModifierDesc* modifiers_dev,
+                                const int32_t* draft_tokens_dev, Stream stream);
+
+void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_slots, int vocab,
+                                 const SlotInput* slots_dev, const SlotSampling* sampling_dev,
+                                 const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
+                                 int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                                 Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                                 SlotTreeCommit* out_commits_dev = nullptr);
+
+void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                               int bucket_slots, int vocab, const SlotInput* slots_dev,
+                               const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
+                               int32_t* out_tokens_dev, int32_t* out_accepted_dev,
+                               SlotError* out_errors_dev, Stream stream,
+                               const TreeSpec* slot_trees_dev = nullptr,
+                               SlotTreeCommit* out_commits_dev = nullptr);
 
 void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t logits_stride_elems,
                   const SlotInput* slots_dev, const SlotSampling* sampling_dev,
@@ -309,6 +341,7 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                     const uint32_t* bitmasks_dev, int bitmask_stride_words,
                     int32_t* out_tokens_dev, int32_t* out_accepted_dev, SlotError* out_errors_dev,
-                    const Workspace& ws, Stream stream);
+                    const Workspace& ws, Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                    SlotTreeCommit* out_commits_dev = nullptr);
 
 }  // namespace seppia::kernels::head

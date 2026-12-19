@@ -1,7 +1,11 @@
 #include "engine/plan.h"
 
 #include "core/math.h"
+#include "models/common/model.h"
+#include "models/common/spec_policy.h"
 #include "models/common/suffix.h"
+#include "seppia/kv.h"
+#include "seppia/vram.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,8 +17,6 @@ namespace {
 
 constexpr int k_min_itl_chunk_tokens = 512;
 constexpr int k_itl_chunk_align_tokens = 256;
-constexpr int k_active_chat_min_tokens = 2048;
-constexpr auto k_active_chat_ttl = std::chrono::minutes(10);
 constexpr std::size_t k_suffix_slot_est_bytes =
     static_cast<std::size_t>(draft::k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
     static_cast<std::size_t>(draft::k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
@@ -38,67 +40,179 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     const std::size_t avail_vram =
         in.free_vram_bytes > in.vram_reserve_bytes ? (in.free_vram_bytes - in.vram_reserve_bytes) : 0;
 
-    int fitted_slots = req_slots;
-    if (fitted_slots > 1 && sp.slot_state_bytes > 0) {
-        const std::size_t max_by_vram =
-            1 + (avail_vram / sp.slot_state_bytes);
-        if (max_by_vram < static_cast<std::size_t>(fitted_slots)) {
-            fitted_slots = std::max(1, static_cast<int>(max_by_vram));
+    const int target_pages =
+        std::max(1, math::ceil_div(std::max(page_tokens, in.target_ctx_tokens), page_tokens));
+    int reserved_pages = target_pages;
+    if (sp.max_kv_pages > 0) reserved_pages = std::min(reserved_pages, sp.max_kv_pages);
+
+    const std::size_t target_kv_bytes =
+        sp.kv_page_bytes > 0
+            ? vram::mul_div_floor(static_cast<std::size_t>(reserved_pages), sp.kv_page_bytes, 1)
+            : 0;
+    const std::size_t kv_budget = std::min(avail_vram, target_kv_bytes);
+    std::size_t rem_vram = avail_vram - kv_budget;
+
+    int initial_pages = reserved_pages;
+    if (sp.kv_page_bytes > 0) {
+        const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
+        if (!in.kv_grow) {
+            reserved_pages = std::min(reserved_pages, std::max(1, fit_pages));
+            initial_pages = reserved_pages;
+        } else {
+            initial_pages = std::min(reserved_pages, std::max(1, fit_pages));
         }
     }
 
-    const int target_pages =
-        std::max(1, math::ceil_div(std::max(page_tokens, in.target_ctx_tokens), page_tokens));
+    const auto floor_verify_bucket = [](int rows) noexcept -> int {
+        int best = 0;
+        for (int b : models::k_verify_bucket_rows) {
+            if (b <= rows) best = b;
+        }
+        return best;
+    };
+
+    const bool has_spec_caps =
+        in.use_multi_slot_spec && sp.supports_spec_verify() &&
+        (std::min(sp.max_neural_spec_slots, in.draft_caps.max_neural_slots) > 0 ||
+         std::min(sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots) > 0);
+    const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
+    const std::size_t one_ckpt_bytes = has_ckpt_caps ? sp.checkpoint_bytes : 0;
+
+    const auto target_verify_rows = [&](int s) noexcept -> int {
+        return floor_verify_bucket(std::min(
+            sp.max_spec_verify_rows,
+            std::max({s * 2, draft::k_batch_max_verify_rows, std::min(128, s + 32)})));
+    };
+    const auto fit_verify_rows = [&](int s) noexcept -> int {
+        return floor_verify_bucket(std::min(
+            sp.max_spec_verify_rows,
+            std::max(s * 2, std::min(32, draft::k_batch_max_verify_rows))));
+    };
+
+    enum class VerifyBudgetTier : uint8_t {
+        target = 0,
+        fit = 1,
+        minimal = 2,
+    };
+
+    const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt,
+                                   VerifyBudgetTier tier) noexcept -> int {
+        if (req_slots <= 1) return 1;
+        int best = 1;
+        for (int s = 2; s <= req_slots; ++s) {
+            std::size_t need = static_cast<std::size_t>(s - 1) * sp.slot_state_bytes;
+            if (reserve_spec) {
+                const int min_v =
+                    tier == VerifyBudgetTier::target
+                        ? target_verify_rows(s)
+                        : (tier == VerifyBudgetTier::fit
+                               ? fit_verify_rows(s)
+                               : floor_verify_bucket(
+                                     std::min(sp.max_spec_verify_rows, std::max(2, s * 2))));
+                need = vram::sat_add(
+                    need, static_cast<std::size_t>(min_v) * sp.spec_verify_row_bytes);
+                const int n_s =
+                    std::min({s, sp.max_neural_spec_slots, in.draft_caps.max_neural_slots});
+                if (n_s > 1 && in.draft_caps.neural_slot_bytes > 0) {
+                    const std::size_t n_need =
+                        static_cast<std::size_t>(n_s - 1) * in.draft_caps.neural_slot_bytes;
+                    need = vram::sat_add(need, std::min(n_need, rem_vram / 2));
+                }
+            } else if (sp.spec_verify_row_bytes > 0) {
+                need = vram::sat_add(need, static_cast<std::size_t>(s - 1) * sp.spec_verify_row_bytes);
+            }
+            if (reserve_ckpt) need = vram::sat_add(need, one_ckpt_bytes);
+            if (need <= rem_vram) {
+                best = s;
+            } else {
+                break;
+            }
+        }
+        return best;
+    };
+
+    constexpr int k_min_slots_for_target_verify = 8;
+    const int target_slot_floor = std::min(req_slots, k_min_slots_for_target_verify);
+    const auto pick_spec_slots = [&](bool reserve_ckpt) noexcept -> int {
+        const int target_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::target);
+        if (target_slots >= target_slot_floor) return target_slots;
+        const int fit_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::fit);
+        if (fit_slots > target_slots) return fit_slots;
+        if (target_slots > 1) return target_slots;
+        return fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
+    };
+
+    int fitted_slots = 1;
+    if (req_slots > 1) {
+        if (has_spec_caps && has_ckpt_caps) fitted_slots = pick_spec_slots(true);
+        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = pick_spec_slots(false);
+        if (fitted_slots <= 1 && has_ckpt_caps) {
+            fitted_slots = fit_slots_for(false, true, VerifyBudgetTier::minimal);
+        }
+        if (fitted_slots <= 1) {
+            fitted_slots = fit_slots_for(false, false, VerifyBudgetTier::minimal);
+        }
+        if (fitted_slots <= 1 && sp.slot_state_bytes > 0 && rem_vram >= sp.slot_state_bytes) {
+            const std::size_t max_by_slot = 1 + (rem_vram / sp.slot_state_bytes);
+            fitted_slots = std::min(req_slots, static_cast<int>(max_by_slot));
+        }
+    }
+
     const std::size_t extra_slot_bytes =
         fitted_slots > 1 ? static_cast<std::size_t>(fitted_slots - 1) * sp.slot_state_bytes : 0;
-    std::size_t rem_vram = avail_vram > extra_slot_bytes ? (avail_vram - extra_slot_bytes) : 0;
-
-    int ckpt_slots = 0;
-    if (fitted_slots > 1 && sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0) {
-        const std::size_t ckpt_budget = rem_vram / 8;
-        ckpt_slots = std::min(sp.checkpoint_slots,
-                              static_cast<int>(ckpt_budget / sp.checkpoint_bytes));
-        rem_vram -= static_cast<std::size_t>(ckpt_slots) * sp.checkpoint_bytes;
-    }
+    rem_vram = rem_vram > extra_slot_bytes ? (rem_vram - extra_slot_bytes) : 0;
 
     int fitted_verify_rows = 0;
     int fitted_neural_slots = 0;
     int fitted_suffix_slots = 0;
-    if (fitted_slots > 1 && in.use_multi_slot_spec && sp.supports_spec_verify()) {
+    if (fitted_slots > 1 && has_spec_caps) {
         const int cap_neural =
             std::min({fitted_slots, sp.max_neural_spec_slots, in.draft_caps.max_neural_slots});
         const int cap_suffix =
             std::min({fitted_slots, sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots});
-        const int want_verify_rows =
-            std::min(sp.max_spec_verify_rows, std::max(fitted_slots * 2, std::min(128, fitted_slots + 32)));
+        const int want_verify_rows = target_verify_rows(fitted_slots);
+        const int min_verify =
+            floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, fitted_slots * 2)));
+        const std::size_t min_verify_bytes =
+            static_cast<std::size_t>(min_verify) * sp.spec_verify_row_bytes;
+        const std::size_t ckpt_hold =
+            (has_ckpt_caps && rem_vram >= vram::sat_add(one_ckpt_bytes, min_verify_bytes))
+                ? one_ckpt_bytes
+                : 0;
+        const std::size_t spec_avail = rem_vram - ckpt_hold;
+        const std::size_t neural_hint =
+            (cap_neural > 1 && in.draft_caps.neural_slot_bytes > 0)
+                ? std::min(static_cast<std::size_t>(cap_neural - 1) * in.draft_caps.neural_slot_bytes,
+                           spec_avail / 2)
+                : 0;
+        const std::size_t verify_vram =
+            spec_avail > neural_hint ? (spec_avail - neural_hint) : spec_avail;
 
-        std::size_t verify_vram = rem_vram / 4;
         fitted_verify_rows = want_verify_rows;
         if (sp.spec_verify_row_bytes > 0) {
             const int max_rows_by_vram = static_cast<int>(verify_vram / sp.spec_verify_row_bytes);
             if (max_rows_by_vram < fitted_verify_rows) {
                 fitted_verify_rows = max_rows_by_vram;
-                out.spec_verify_vram_clamped = true;
             }
         }
-        int bucketed_verify_rows = 0;
-        for (int b : models::k_verify_bucket_rows) {
-            if (b <= fitted_verify_rows) bucketed_verify_rows = b;
+        fitted_verify_rows = floor_verify_bucket(fitted_verify_rows);
+        if (fitted_verify_rows < fit_verify_rows(fitted_slots)) {
+            out.spec_verify_vram_clamped = true;
         }
-        fitted_verify_rows = bucketed_verify_rows;
+        std::size_t used_verify = 0;
         if (fitted_verify_rows < 2) {
             if (want_verify_rows >= 2) out.spec_verify_vram_clamped = true;
             fitted_verify_rows = 0;
         } else {
-            const std::size_t used_verify =
-                static_cast<std::size_t>(fitted_verify_rows) * sp.spec_verify_row_bytes;
+            used_verify = static_cast<std::size_t>(fitted_verify_rows) * sp.spec_verify_row_bytes;
             rem_vram = rem_vram > used_verify ? (rem_vram - used_verify) : 0;
         }
 
         if (fitted_verify_rows > 0 && cap_neural > 0) {
             fitted_neural_slots = cap_neural;
+            const std::size_t neural_vram =
+                (has_ckpt_caps && rem_vram > one_ckpt_bytes) ? (rem_vram - one_ckpt_bytes) : rem_vram;
             if (in.draft_caps.neural_slot_bytes > 0 && fitted_neural_slots > 1) {
-                const std::size_t neural_vram = rem_vram / 3;
                 const int max_neural_by_vram =
                     1 + static_cast<int>(neural_vram / in.draft_caps.neural_slot_bytes);
                 if (max_neural_by_vram < fitted_neural_slots) {
@@ -130,22 +244,16 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         }
         if (fitted_neural_slots == 0 && fitted_suffix_slots == 0) {
             fitted_verify_rows = 0;
+            rem_vram = vram::sat_add(rem_vram, used_verify);
         }
     }
 
-    int reserved_pages = target_pages;
-    if (sp.max_kv_pages > 0) reserved_pages = std::min(reserved_pages, sp.max_kv_pages);
-    int initial_pages = reserved_pages;
-    if (sp.kv_page_bytes > 0 && rem_vram > 0) {
-        const int fit_pages = static_cast<int>(rem_vram / sp.kv_page_bytes);
-        if (fit_pages > 0) {
-            if (!in.kv_grow) {
-                reserved_pages = std::min(reserved_pages, std::max(1, fit_pages));
-                initial_pages = reserved_pages;
-            } else {
-                initial_pages = std::min(reserved_pages, std::max(1, fit_pages));
-            }
-        }
+    int ckpt_slots = 0;
+    if (fitted_slots > 1 && has_ckpt_caps && rem_vram >= sp.checkpoint_bytes) {
+        const std::size_t ckpt_budget = std::max(sp.checkpoint_bytes, rem_vram / 2);
+        ckpt_slots =
+            std::min(sp.checkpoint_slots, static_cast<int>(ckpt_budget / sp.checkpoint_bytes));
+        rem_vram -= static_cast<std::size_t>(ckpt_slots) * sp.checkpoint_bytes;
     }
 
     out.pool.max_slots = fitted_slots;
@@ -156,6 +264,51 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     out.fitted_neural_slots = fitted_neural_slots;
     out.fitted_suffix_slots = fitted_suffix_slots;
     return out;
+}
+
+PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                                 const RuntimePoolOptions& opts) {
+    PoolPlanInput plan_in{};
+    plan_in.spec = runtime.batch_spec();
+    if (const char* const spec_err = models::validate_batch_spec(plan_in.spec);
+        spec_err != nullptr) {
+        throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
+                                    spec_err);
+    }
+    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    if (plan_in.draft_caps.neural_checkpoint_bytes > 0) {
+        std::size_t sealed_bytes = 0;
+        if (kv::is_sealed(runtime.kv_format()) && plan_in.spec.page_tokens > 0) {
+            const int tail_pages =
+                math::ceil_div(kv::k_seal_eff_tail_tokens, plan_in.spec.page_tokens);
+            sealed_bytes = static_cast<std::size_t>(tail_pages) * plan_in.spec.kv_page_bytes;
+        }
+        if (plan_in.spec.checkpoint_slots > 0 && opts.cache_is_enabled) {
+            plan_in.spec.checkpoint_bytes +=
+                sealed_bytes + plan_in.draft_caps.neural_checkpoint_bytes;
+        }
+    }
+    if (!opts.cache_is_enabled) plan_in.spec.checkpoint_slots = 0;
+    if (opts.plan_recommended_max_slots > 0) {
+        plan_in.spec.recommended_max_slots =
+            std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);
+    }
+    plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
+    plan_in.target_ctx_tokens = opts.target_ctx_tokens;
+    plan_in.free_vram_bytes = opts.free_vram_bytes;
+    plan_in.vram_reserve_bytes =
+        vram::sat_add(opts.vram_floor_bytes, runtime.finalize_reserve_bytes());
+    plan_in.host_ram_available_bytes = opts.host_ram_available_bytes;
+    plan_in.kv_grow = opts.kv_grow;
+    plan_in.use_multi_slot_spec = opts.use_multi_slot_spec;
+
+    const PoolPlanResult res = pool(plan_in);
+    runtime.init_batch_pool(res.pool);
+    if (drafter != nullptr) {
+        drafter->init_slots(res.fitted_neural_slots, res.fitted_suffix_slots, runtime.stream());
+        drafter->init_slot_checkpoints(res.pool.checkpoint_slots);
+    }
+    return res;
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
@@ -244,22 +397,8 @@ bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, 
     return true;
 }
 
-int32_t slot(int max_slots, int prompt_tokens, const SlotAffinity& affinity,
-             std::span<const bool> slot_occupied) noexcept {
+int32_t slot(int max_slots, std::span<const bool> slot_occupied) noexcept {
     const int n = std::min(max_slots, static_cast<int>(slot_occupied.size()));
-    if (n <= 0) return -1;
-    if (n == 1) return slot_occupied[0] ? -1 : 0;
-
-    const bool keep_slot0_for_chat =
-        affinity.slot0_is_active_chat && affinity.since_slot0_use <= k_active_chat_ttl;
-    const bool is_long_chat = prompt_tokens >= k_active_chat_min_tokens;
-
-    if (is_long_chat && !slot_occupied[0]) return 0;
-    if (!is_long_chat && keep_slot0_for_chat) {
-        for (int i = 1; i < n; ++i) {
-            if (!slot_occupied[static_cast<std::size_t>(i)]) return i;
-        }
-    }
     for (int i = 0; i < n; ++i) {
         if (!slot_occupied[static_cast<std::size_t>(i)]) return i;
     }

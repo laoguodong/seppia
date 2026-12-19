@@ -128,6 +128,12 @@ bool probe_vmm(int device) noexcept {
         supported == 0) {
         return false;
     }
+    int integrated = 0;
+    if (dl.api.device_get_attribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, cu_dev) !=
+            CUDA_SUCCESS ||
+        integrated != 0) {
+        return false;
+    }
     const CUmemAllocationProp prop = make_prop(static_cast<int>(cu_dev));
     std::size_t gran = 0;
     if (dl.api.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=

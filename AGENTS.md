@@ -50,6 +50,8 @@ Keep the layer dependency DAG strictly acyclic:
 | **CUDA sanitizers (GPU)** | `python3 scripts/check_cuda_sanitizers.py --build build/sm89` (`--filter <regex>`) | Auto-discovers `-L l0` GPU tests via CTest JSON (`memcheck+synccheck+racecheck`; targeted `--filter` for fast loops). |
 | **VRAM / RSS leak gate** | `python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...` | Enforces `0 MiB` VRAM/RSS/FD leak across repeated runs. |
 | **Nsight Systems / Compute** | `./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- ...` / `./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "<rx>" -- ...` | CUDA Graph replay sanity, idle-gap audit, and Tensor Core / stall-bound roofline profiling. |
+| **nsys SQLite budget gate** | `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` | Fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallback kernels, or `> 3%` per-category `ms/rnd` regressions. |
+| **Serve greedy & batch identity** | `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` | ~45s live-server gate: repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-tok long prefill, and `--save-ref`/`--compare-ref` parity. |
 
 ### 1. Static Perf-Lint & Style Scan Rules
 
@@ -92,6 +94,9 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - `cuda_gpu_kern_sum`: naive or unfused fallback kernels or cooperative-grid stalls climbing into the top 10.
 - `cuda_gpu_mem_time_sum`: large unexpected Host-to-Device or Device-to-Host copy stalls during decode steps.
 - `profile_ncu.sh`: `STALL-BOUND` hot kernels (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`) or low `TC%` where Tensor Cores should dominate.
+- **Mandatory 2-min real-weight smoke before merging Qwen4 / kernel PRs:**
+  1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` (`repeat`, `Solo == C=4`, `Solo-after-C=4`, `~1,500`-tok prefill).
+  2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` (`0` forbidden fallbacks, `0` live graph instantiations/storms, `<= 3%` category delta).
 
 ## Fast Local Build & Host Resource Discipline
 
@@ -109,3 +114,7 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - Register-audit every touched CUDA kernel at full production shapes with `cuobjdump` and `ptxas` (`scripts/check_spills.py --strict-hot`) for `0` spills and `0` SASS `STL`/`LDL` across CUDA `12.8` and `13.4`.
 - Keep all code portable across Linux GCC `-Wall -Wextra -Werror`, Windows MSVC `/W4`, and CUDA 12.8+ with no nested generic-lambda `constexpr` captures.
 - Every benchmark or comparison MUST be strictly apples-to-apples on identical task, inputs, context length, quantization mode, and measured hardware.
+- **Fail-Closed 6-Gate Sequence (Mandatory for Perf / Architecture PRs):**
+  1. **Pre-Code Gate:** Audit competing engines + live `nsys`/`ncu` roofline and pass the 3-Auditor paper gate (`>= 9.0 / 10`) before editing code.
+  2. **Static & Host Gates:** Clear `scripts/premerge_gate.py --mode lint` (`style_scan --strict`, `perf_lint --strict`, all script tests) plus `cpu-tests`, `cpu-asan`, and `5×` `cpu-tsan`.
+  3. **Silicon, Hygiene & Live Workload Gates:** Clear `0` hot spills across CUDA `12.8` + `13.4` (`check_spills.py --strict-hot`), `check_cuda_sanitizers.py`, `validate --compare-logits`, `0 MiB` VRAM/RSS leak (`profile_mem.py`), `BIG_CHIEF_UNSLOP` pre-PR audit, and live full-workload verification (solo + concurrent batching + long-context prefill/warm-TTFT) with `0` `[seppia:perf:warn]` and `< 5 ms` post-decode stall.
