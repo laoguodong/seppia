@@ -117,11 +117,11 @@ enum class SpillMode : uint8_t {
 };
 
 inline constexpr auto k_spill_mode_names =
-    std::to_array<std::pair<std::string_view, SpillMode>>({
+    std::array<std::pair<std::string_view, SpillMode>, 3>{{
         {"auto", SpillMode::auto_pick},
         {"hybrid", SpillMode::hybrid},
         {"gpu", SpillMode::gpu},
-    });
+    }};
 
 constexpr std::string_view name_of(SpillMode m) noexcept {
     return lookup_name(k_spill_mode_names, m);
