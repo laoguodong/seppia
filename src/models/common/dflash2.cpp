@@ -43,6 +43,24 @@ constexpr float k_default_c0_ratio = 0.80f;
 constexpr int k_min_selector_top_k = 16;
 constexpr int k_suffix_t1_min_len = 8;
 
+struct Qwen4SegSpec {
+    static constexpr int k_en_core_end = 32768;
+    static constexpr int k_en_end = 65536;
+    static constexpr int k_cjk_beg = 95712;       // 16-row aligned; includes '的' (95726)
+    static constexpr int k_cjk_core_end = 121344; // 16-row aligned; core high-freq CJK
+    static constexpr int k_cjk_full_end = 148352; // 16-row aligned; full [95712,148352) CJK
+    static constexpr int k_tail_len = 512;
+    static constexpr std::array<int, 6> k_tier_vocabs = {
+        33792, 59424, 66560, 92192, 122368, 149376,
+    };
+
+    static bool enabled(int valid_vocab) noexcept {
+        return (env::integer_or("SEPPIA_DFLASH2_SEGMENTS", 1) != 0) &&
+               (valid_vocab >= 248080) && ((valid_vocab & 15) == 0) &&
+               (k_cjk_full_end + 4096 < valid_vocab);
+    }
+};
+
 struct DraftView {
     const Config* cfg = nullptr;
     int ring_slots = 0;
@@ -1409,12 +1427,22 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     if (shared_weights.unembed.format != weights::DenseFormat::exl3) {
         const ShortlistTierPlan plan = plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k);
+        std::vector<int> meas_vocabs;
         if (plan.count > 1) {
+            for (int t = 0; t < plan.count - 1; ++t) {
+                meas_vocabs.push_back(plan.vocabs[static_cast<std::size_t>(t)]);
+            }
+        }
+        if (Qwen4SegSpec::enabled(valid_vocab_)) {
+            for (int tv : Qwen4SegSpec::k_tier_vocabs) {
+                meas_vocabs.push_back(tv);
+            }
+        }
+        if (!meas_vocabs.empty()) {
             static constexpr int32_t k_sentinel_row = 0;
             weights::Dense mapped_unembed = shared_weights.unembed;
             mapped_unembed.row_map = &k_sentinel_row;
-            for (int t = 0; t < plan.count - 1; ++t) {
-                const int tv = plan.vocabs[static_cast<std::size_t>(t)];
+            for (int tv : meas_vocabs) {
                 for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
                     if (slot_count > 0 && block_tokens < 2) continue;
                     draft_ws = std::max(
@@ -1736,6 +1764,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         fp = math::hash_combine(fp, static_cast<uint64_t>(pinned_tail_count_));
         fp = math::hash_combine(fp, static_cast<uint64_t>(k_exl3_shortlist_hot_strips));
         fp = math::hash_combine(fp, static_cast<uint64_t>(num_tiers_));
+    } else if (segmented_shortlist_) {
+        fp = math::hash_combine(fp, math::fnv1a64("shortlist.qwen4_seg.v2"));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(num_tiers_));
     }
     fingerprint_hash_ = fp;
 
@@ -1755,6 +1786,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         } else {
             exl3_note = ", exl3_strips=off";
         }
+    } else if (num_tiers_ > 1) {
+        exl3_note = segmented_shortlist_ ? ", shortlist=qwen4_seg(" : ", shortlist=prefix(";
+        for (int t = 0; t < num_tiers_; ++t) {
+            if (t > 0) exl3_note.push_back('/');
+            exl3_note += std::to_string(tiers_[static_cast<std::size_t>(t)].vocab);
+        }
+        exl3_note += ", q4=" + std::to_string(compact_q4_vocab_) + ")";
     }
     char msg[512];
     const std::string_view wf_name = weights::name_of(weight_format_);
@@ -1895,7 +1933,7 @@ void DFlash2::init_shortlist(Stream stream) {
                 host_init[off + static_cast<std::size_t>(st.prefix_strips + i)] =
                     pinned_tail_begin_ + i;
             }
-            const uint8_t bit = static_cast<uint8_t>(1u << t);
+            const uint16_t bit = static_cast<uint16_t>(1u << t);
             for (int s = 0; s < k_exl3_shortlist_hot_strips; ++s) {
                 const int32_t sid = st.prefix_strips + s;
                 host_init[off + static_cast<std::size_t>(st.hot_offset + s)] = sid;
@@ -1912,28 +1950,99 @@ void DFlash2::init_shortlist(Stream stream) {
         return;
     }
 
-    const ShortlistTierPlan plan =
-        (vocab_override_ == 0 && shared_.unembed.row_map == nullptr)
-            ? plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k)
-            : ShortlistTierPlan{{{vocab_override_ > 0 ? vocab_override_ : valid_vocab_}}, 1};
-    if (plan.count <= 1) {
-        const int v = plan.vocabs[0];
-        tiers_[0] = ShortlistTier{v, v, const_cast<int32_t*>(shared_.unembed.row_map), 0};
-        num_tiers_ = 1;
-        return;
-    }
+    hot_init_base_.fill(0);
+    segmented_shortlist_ = false;
+    struct VocabSpan {
+        int beg = 0;
+        int end = 0;
+    };
+    struct TierPlan {
+        int hot_offset = 0;
+        int hot_init_base = 0;
+        int q4_required_vocab = 0;
+        std::array<VocabSpan, 6> spans{};
+        int span_count = 0;
+    };
 
-    const int pruned_tiers = plan.count - 1;
+    const bool allow_pruned = (vocab_override_ == 0 && shared_.unembed.row_map == nullptr);
+    const bool use_qwen4_segments = allow_pruned && Qwen4SegSpec::enabled(valid_vocab_);
+
+    std::array<TierPlan, k_max_shortlist_tiers - 1> plans{};
+    int pruned_tiers = 0;
     std::size_t map_elems = 0;
-    for (int t = 0; t < pruned_tiers; ++t) {
-        const int tv = plan.vocabs[static_cast<std::size_t>(t)];
-        tiers_[static_cast<std::size_t>(t)] =
-            ShortlistTier{tv, tv - k_shortlist_hot_slots, nullptr, 0};
-        map_elems += static_cast<std::size_t>(tv);
+    if (use_qwen4_segments) {
+        segmented_shortlist_ = true;
+        const int tail_beg = valid_vocab_ - Qwen4SegSpec::k_tail_len;
+        const int s0_len = Qwen4SegSpec::k_en_core_end + Qwen4SegSpec::k_tail_len;
+        const int cjk_core_len = Qwen4SegSpec::k_cjk_core_end - Qwen4SegSpec::k_cjk_beg;
+        const int en_ext_len = Qwen4SegSpec::k_en_end - Qwen4SegSpec::k_en_core_end;
+        const int tech_en_len = Qwen4SegSpec::k_cjk_beg - Qwen4SegSpec::k_en_end;
+        const int cjk_rare_len = Qwen4SegSpec::k_cjk_full_end - Qwen4SegSpec::k_cjk_core_end;
+
+        const VocabSpan s_en0{0, Qwen4SegSpec::k_en_core_end};
+        const VocabSpan s_tail{tail_beg, valid_vocab_};
+        const VocabSpan s_cjk1{Qwen4SegSpec::k_cjk_beg, Qwen4SegSpec::k_cjk_core_end};
+        const VocabSpan s_en2{Qwen4SegSpec::k_en_core_end, Qwen4SegSpec::k_en_end};
+        const VocabSpan s_tech3{Qwen4SegSpec::k_en_end, Qwen4SegSpec::k_cjk_beg};
+        const VocabSpan s_cjk4{Qwen4SegSpec::k_cjk_core_end, Qwen4SegSpec::k_cjk_full_end};
+
+        const int t0_off = s0_len;
+        const int t1_off = t0_off + cjk_core_len;
+        const int t2_off = t0_off + en_ext_len;
+        const int t3_off = t1_off + en_ext_len;
+        const int t4_off = t3_off + tech_en_len;
+        const int t5_off = t4_off + cjk_rare_len;
+
+        plans[0] = TierPlan{t0_off, Qwen4SegSpec::k_en_core_end, t0_off, {s_en0, s_tail}, 2};
+        plans[1] = TierPlan{
+            t1_off, Qwen4SegSpec::k_cjk_core_end, t1_off, {s_en0, s_tail, s_cjk1}, 3};
+        plans[2] = TierPlan{t2_off, Qwen4SegSpec::k_en_end, t3_off, {s_en0, s_tail, s_en2}, 3};
+        plans[3] = TierPlan{
+            t3_off, Qwen4SegSpec::k_en_end, t3_off, {s_en0, s_tail, s_cjk1, s_en2}, 4};
+        plans[4] = TierPlan{
+            t4_off, Qwen4SegSpec::k_cjk_core_end, t4_off,
+            {s_en0, s_tail, s_cjk1, s_en2, s_tech3}, 5};
+        plans[5] = TierPlan{t5_off,
+                            Qwen4SegSpec::k_cjk_full_end,
+                            t5_off,
+                            {s_en0, s_tail, s_cjk1, s_en2, s_tech3, s_cjk4},
+                            6};
+
+        pruned_tiers = 6;
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const auto tu = static_cast<std::size_t>(t);
+            const TierPlan& pl = plans[tu];
+            const int tv = pl.hot_offset + k_shortlist_hot_slots;
+            tiers_[tu] = ShortlistTier{tv, pl.hot_offset, nullptr, 0, 0, 0, nullptr,
+                                       pl.q4_required_vocab};
+            hot_init_base_[tu] = pl.hot_init_base;
+            map_elems += static_cast<std::size_t>(tv);
+        }
+    } else {
+        const ShortlistTierPlan plan =
+            allow_pruned
+                ? plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k)
+                : ShortlistTierPlan{{{vocab_override_ > 0 ? vocab_override_ : valid_vocab_}}, 1};
+        if (plan.count <= 1) {
+            const int v = plan.vocabs[0];
+            tiers_[0] = ShortlistTier{v, v, const_cast<int32_t*>(shared_.unembed.row_map), 0};
+            num_tiers_ = 1;
+            return;
+        }
+        pruned_tiers = plan.count - 1;
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const auto tu = static_cast<std::size_t>(t);
+            const int tv = plan.vocabs[tu];
+            const int hot_off = tv - k_shortlist_hot_slots;
+            tiers_[tu] = ShortlistTier{tv, hot_off, nullptr, 0, 0, 0, nullptr, hot_off};
+            plans[tu] = TierPlan{hot_off, hot_off, hot_off, {VocabSpan{0, hot_off}}, 1};
+            hot_init_base_[tu] = hot_off;
+            map_elems += static_cast<std::size_t>(tv);
+        }
     }
     tiers_[static_cast<std::size_t>(pruned_tiers)] =
         ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
-    num_tiers_ = plan.count;
+    num_tiers_ = pruned_tiers + 1;
     shortlist_map_dev_ =
         static_cast<int32_t*>(heap_.alloc(map_elems * sizeof(int32_t), 256));
     const std::size_t hot_pin_bytes =
@@ -1944,50 +2053,66 @@ void DFlash2::init_shortlist(Stream stream) {
     }
     shortlist_hot_pinned_ =
         pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
-    hot_mask_.assign(static_cast<std::size_t>(valid_vocab_), 0u);
+    hot_mask_.assign(static_cast<std::size_t>(valid_vocab_), uint16_t{0});
 
     std::vector<int32_t> host_init(map_elems);
     std::size_t off = 0;
     for (int t = 0; t < pruned_tiers; ++t) {
-        ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+        const auto tu = static_cast<std::size_t>(t);
+        ShortlistTier& st = tiers_[tu];
+        const TierPlan& plan = plans[tu];
         st.row_map_dev = shortlist_map_dev_ + off;
-        for (int i = 0; i < st.vocab; ++i) {
-            host_init[off + static_cast<std::size_t>(i)] = i;
+        const uint16_t static_bit = static_cast<uint16_t>(256u << t);
+        int write_idx = 0;
+        for (int si = 0; si < plan.span_count; ++si) {
+            const VocabSpan& sp = plan.spans[static_cast<std::size_t>(si)];
+            for (int phys = sp.beg; phys < sp.end; ++phys) {
+                host_init[off + static_cast<std::size_t>(write_idx++)] = phys;
+                hot_mask_[static_cast<std::size_t>(phys)] |= static_bit;
+            }
         }
-        const uint8_t bit = static_cast<uint8_t>(1u << t);
+        const uint16_t bit = static_cast<uint16_t>(1u << t);
         for (int s = 0; s < k_shortlist_hot_slots; ++s) {
-            const int32_t tok = st.hot_offset + s;
-            hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
+            const int32_t tok = plan.hot_init_base + s;
+            host_init[off + static_cast<std::size_t>(st.hot_offset + s)] = tok;
+            hot_ring_[tu][static_cast<std::size_t>(s)] = tok;
             hot_mask_[static_cast<std::size_t>(tok)] |= bit;
         }
-        hot_cursor_[static_cast<std::size_t>(t)] = 0;
-        hot_gen_[static_cast<std::size_t>(t)] = 0;
+        hot_cursor_[tu] = 0;
+        hot_gen_[tu] = 0;
         off += static_cast<std::size_t>(st.vocab);
     }
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
     if (kernels::supports_compact_q4_head(shared_.unembed) && num_tiers_ > 1 && max_tokens_ >= 1 &&
         cfg_.selector_top_k <= k_q4_max_top_k) {
-        const int pref_tier = std::min(1, num_tiers_ - 2);
+        const int max_q4_tier =
+            use_qwen4_segments ? (num_tiers_ - 2) : std::min(1, num_tiers_ - 2);
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         int chosen_vocab = 0;
+        int chosen_tier = -1;
         std::size_t chosen_bytes = 0;
-        for (int t = pref_tier; t >= 0; --t) {
-            const int cand_vocab = tiers_[static_cast<std::size_t>(t)].hot_offset;
+        const int32_t* chosen_row_map = nullptr;
+        for (int t = max_q4_tier; t >= 0; --t) {
+            const ShortlistTier& qst = tiers_[static_cast<std::size_t>(t)];
+            const int cand_vocab = qst.hot_offset;
             const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
             if (should_build_compact_q4(free_bytes, vram_reserve_bytes_, cand_bytes)) {
                 chosen_vocab = cand_vocab;
+                chosen_tier = t;
                 chosen_bytes = cand_bytes;
+                chosen_row_map = use_qwen4_segments ? qst.row_map_dev : nullptr;
                 break;
             }
         }
         if (chosen_vocab > 0) {
             compact_q4_buf_ = cuda::DeviceBuffer(chosen_bytes);
             kernels::repack_to_q4_tiles(shared_.unembed, chosen_vocab, compact_q4_buf_.data(),
-                                        stream);
+                                        stream, chosen_row_map);
             compact_q4_vocab_ = chosen_vocab;
+            compact_q4_tier_ = chosen_tier;
         } else {
             perf::state().note("dflash2_compact_q4_skipped_vram",
                                "tight VRAM headroom; skipping compact Q4 shortlist");
@@ -2018,18 +2143,20 @@ void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
         }
         for (int t = 0; t < pruned_tiers; ++t) {
             const ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+            const uint16_t static_bit = static_cast<uint16_t>(256u << t);
             bool covered = exl3_strip_mode_
                                ? ((key < st.prefix_strips) || (key >= pinned_tail_begin_))
-                               : (key < st.hot_offset);
+                               : ((hot_mask_[static_cast<std::size_t>(key)] & static_bit) != 0u);
             if (!covered) {
-                const uint8_t bit = static_cast<uint8_t>(1u << t);
+                const uint16_t bit = static_cast<uint16_t>(1u << t);
                 covered = (hot_mask_[static_cast<std::size_t>(key)] & bit) != 0u;
                 if (!covered) {
                     const int cur = hot_cursor_[static_cast<std::size_t>(t)];
                     const int32_t evicted =
                         hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)];
                     if (evicted >= 0 && evicted < key_limit) {
-                        hot_mask_[static_cast<std::size_t>(evicted)] &= static_cast<uint8_t>(~bit);
+                        hot_mask_[static_cast<std::size_t>(evicted)] &=
+                            static_cast<uint16_t>(~bit);
                     }
                     hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)] = key;
                     hot_mask_[static_cast<std::size_t>(key)] |= bit;
@@ -2227,8 +2354,10 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
     } else {
         dv.params = params_dev_;
     }
-    if (compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
-        st.hot_offset <= compact_q4_vocab_ && st.row_map_dev != nullptr) {
+    const bool q4_tier_matches = !segmented_shortlist_ || tier_idx == compact_q4_tier_;
+    if (q4_tier_matches && compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
+        st.q4_required_vocab > 0 && st.q4_required_vocab <= compact_q4_vocab_ &&
+        st.row_map_dev != nullptr) {
         dv.compact_q4_dev = compact_q4_buf_.data();
         dv.compact_q4_prefix_vocab = st.hot_offset;
     }
@@ -2484,9 +2613,9 @@ void DFlash2::rebuild_hot_mask() noexcept {
     const int pruned_tiers = num_tiers_ - 1;
     const int hot_slots = exl3_strip_mode_ ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots;
     const int id_limit = exl3_strip_mode_ ? total_strips_ : valid_vocab_;
-    std::fill(hot_mask_.begin(), hot_mask_.end(), uint8_t{0});
+    for (uint16_t& m : hot_mask_) m &= uint16_t{0xFF00u};
     for (int t = 0; t < pruned_tiers; ++t) {
-        const uint8_t bit = static_cast<uint8_t>(1u << t);
+        const uint16_t bit = static_cast<uint16_t>(1u << t);
         const auto& ring = hot_ring_[static_cast<std::size_t>(t)];
         for (int s = 0; s < hot_slots; ++s) {
             const int32_t id = ring[static_cast<std::size_t>(s)];
@@ -2516,7 +2645,8 @@ void DFlash2::reset(Stream stream) {
             exl3_strip_mode_ ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots;
         for (int t = 0; t < pruned_tiers; ++t) {
             const ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
-            const int base = exl3_strip_mode_ ? st.prefix_strips : st.hot_offset;
+            const int base = exl3_strip_mode_ ? st.prefix_strips
+                                             : hot_init_base_[static_cast<std::size_t>(t)];
             for (int s = 0; s < hot_slots; ++s) {
                 hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = base + s;
             }
@@ -2779,12 +2909,26 @@ void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) no
     }
 }
 
+DFlash2::ShortlistState DFlash2::shortlist_state() const noexcept {
+    return {active_tier_, obs_count_, win_pos_, miss_mask_, hot_cursor_, hot_ring_};
+}
+
+void DFlash2::restore_shortlist_state(const ShortlistState& saved) noexcept {
+    active_tier_ = saved.active_tier;
+    obs_count_ = saved.obs_count;
+    win_pos_ = saved.win_pos;
+    miss_mask_ = saved.miss_mask;
+    hot_cursor_ = saved.hot_cursor;
+    hot_ring_ = saved.hot_ring;
+    rebuild_hot_mask();
+}
+
 void DFlash2::save_checkpoint(Stream stream) {
     last_stream_ = stream;
     CUDA_CHECK(
         cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     checkpoint_length_ = length_;
-    ckpt_shortlist_ = {active_tier_, obs_count_, win_pos_, miss_mask_, hot_cursor_, hot_ring_};
+    ckpt_shortlist_ = shortlist_state();
 
     constexpr int32_t k_df2_meta_magic = 0x44463231;
     constexpr int32_t k_df2_meta_ver = 1;
@@ -2819,13 +2963,7 @@ void DFlash2::restore_checkpoint(Stream stream) {
     CUDA_CHECK(
         cudaMemcpyAsync(kv_ring_base_, checkpoint_buf_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     length_ = checkpoint_length_;
-    active_tier_ = ckpt_shortlist_.active_tier;
-    obs_count_ = ckpt_shortlist_.obs_count;
-    win_pos_ = ckpt_shortlist_.win_pos;
-    miss_mask_ = ckpt_shortlist_.miss_mask;
-    hot_cursor_ = ckpt_shortlist_.hot_cursor;
-    hot_ring_ = ckpt_shortlist_.hot_ring;
-    rebuild_hot_mask();
+    restore_shortlist_state(ckpt_shortlist_);
 }
 
 std::vector<ConstDeviceSpan> DFlash2::checkpoint_read_spans() const {

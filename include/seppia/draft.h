@@ -51,6 +51,7 @@ struct SlotCaps {
     int max_neural_slots = 0;
     int max_suffix_slots = 0;
     std::size_t neural_slot_bytes = 0;
+    std::size_t neural_checkpoint_bytes = 0;
 
     constexpr int max_slots() const noexcept {
         return max_neural_slots > max_suffix_slots ? max_neural_slots : max_suffix_slots;
@@ -254,6 +255,11 @@ class Drafter {
     virtual void warm_slots(std::span<const int> /*slot_counts*/, int /*verify_row_cap*/,
                             Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+    virtual void init_slot_checkpoints(int /*count*/) {}
+    virtual void save_slot_checkpoint(int32_t /*id*/, int32_t /*slot_id*/,
+                                      int /*prefix_tokens*/, Stream /*stream*/) {}
+    virtual bool restore_slot_checkpoint(int32_t /*id*/, int32_t /*slot_id*/,
+                                         int /*prefix_tokens*/, Stream /*stream*/) { return false; }
     virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
                               std::span<const int32_t> /*tokens*/,

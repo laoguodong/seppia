@@ -49,6 +49,7 @@ draft::SlotCaps DFlash2::slot_caps() const noexcept {
     caps.max_neural_slots = slots_initialized_ ? slot_count_ : k_max_batch_draft_slots;
     caps.max_suffix_slots = 0;
     caps.neural_slot_bytes = kv_ring_bytes_;
+    caps.neural_checkpoint_bytes = kv_ring_bytes_;
     return caps;
 }
 
@@ -333,6 +334,52 @@ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
         return;
     }
     extra_kv_rings_[static_cast<std::size_t>(slot_id - 1)].zero_async(stream);
+}
+
+void DFlash2::init_slot_checkpoints(int count) {
+    const auto n = static_cast<std::size_t>(std::max(0, count));
+    slot_checkpoint_rings_ = n > 0 ? cuda::DeviceBuffer(n * kv_ring_bytes_) : cuda::DeviceBuffer{};
+    slot_checkpoints_.assign(n, {});
+}
+
+void DFlash2::save_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream stream) {
+    const auto index = static_cast<std::size_t>(id);
+    if (index >= slot_checkpoints_.size()) return;
+    SlotCheckpoint& saved = slot_checkpoints_[index];
+    saved.prefix_tokens = 0;
+    if (prefix_tokens <= 0 || slot_id < 0 || slot_id >= slot_count_ ||
+        (slot_id == 0 && length_ != prefix_tokens)) {
+        return;
+    }
+
+    last_stream_ = stream;
+    auto* dst = static_cast<std::byte*>(slot_checkpoint_rings_.data()) + index * kv_ring_bytes_;
+    CUDA_CHECK(cudaMemcpyAsync(dst, slot_ring_base(slot_id), kv_ring_bytes_,
+                               cudaMemcpyDeviceToDevice, stream));
+    saved.has_solo_shortlist = slot_id == 0 && num_tiers_ > 1;
+    if (saved.has_solo_shortlist) saved.shortlist = shortlist_state();
+    saved.prefix_tokens = prefix_tokens;
+}
+
+bool DFlash2::restore_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens, Stream stream) {
+    const auto index = static_cast<std::size_t>(id);
+    if (index >= slot_checkpoints_.size() || prefix_tokens <= 0 ||
+        slot_id < 0 || slot_id >= slot_count_) {
+        return false;
+    }
+    const SlotCheckpoint& saved = slot_checkpoints_[index];
+    if (saved.prefix_tokens != prefix_tokens) return false;
+
+    last_stream_ = stream;
+    const auto* src = static_cast<const std::byte*>(slot_checkpoint_rings_.data()) +
+                      index * kv_ring_bytes_;
+    CUDA_CHECK(cudaMemcpyAsync(slot_ring_base(slot_id), src, kv_ring_bytes_,
+                               cudaMemcpyDeviceToDevice, stream));
+    if (slot_id == 0) {
+        length_ = prefix_tokens;
+        if (saved.has_solo_shortlist) restore_shortlist_state(saved.shortlist);
+    }
+    return true;
 }
 
 void DFlash2::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {

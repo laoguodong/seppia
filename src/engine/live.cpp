@@ -309,6 +309,7 @@ class LiveEngine final : public Engine {
             .host_ram_available_bytes = os::ram_available_bytes(),
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
+            .cache_is_enabled = resolved.options.cache_isolation != tier::CacheIsolation::off,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =

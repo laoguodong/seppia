@@ -386,6 +386,20 @@ class SuffixHybridMixin : public Base {
         suffix_pool_.reset_slot(slot_id);
     }
 
+    void init_slot_checkpoints(int count) override {
+        inner_.init_slot_checkpoints(count);
+    }
+
+    void save_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens,
+                              Stream stream) override {
+        inner_.save_slot_checkpoint(id, slot_id, prefix_tokens, stream);
+    }
+
+    bool restore_slot_checkpoint(int32_t id, int32_t slot_id, int prefix_tokens,
+                                 Stream stream) override {
+        return inner_.restore_slot_checkpoint(id, slot_id, prefix_tokens, stream);
+    }
+
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override {
         inner_.retain_slot_prefix(slot_id, prefix_tokens, stream);
     }

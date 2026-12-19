@@ -272,7 +272,7 @@ void test_dflash2_discovery_and_suffix_policy() {
 
 void test_shortlist_tier_plan_and_compact_q4_policy() {
     static_assert(k_shortlist_tier0 == 98304);
-    static_assert(k_max_shortlist_tiers == 4);
+    static_assert(k_max_prefix_shortlist_tiers == 4);
 
     const ShortlistTierPlan p_qwen = plan_shortlist_tiers(248320, 16);
     SEPPIA_TEST_EQ(p_qwen.count, 4);
@@ -308,7 +308,7 @@ void test_shortlist_tier_plan_and_compact_q4_policy() {
 
     for (int v : {32000, 40960, 68000, 129280, 200064, 248320, 524288}) {
         const ShortlistTierPlan p = plan_shortlist_tiers(v, 16);
-        SEPPIA_TEST_CHECK(p.count >= 1 && p.count <= k_max_shortlist_tiers);
+        SEPPIA_TEST_CHECK(p.count >= 1 && p.count <= k_max_prefix_shortlist_tiers);
         SEPPIA_TEST_EQ(p.vocabs[static_cast<std::size_t>(p.count - 1)], v);
         for (int i = 1; i < p.count; ++i) {
             SEPPIA_TEST_CHECK(p.vocabs[static_cast<std::size_t>(i)] >

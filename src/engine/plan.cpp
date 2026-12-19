@@ -4,6 +4,7 @@
 #include "models/common/model.h"
 #include "models/common/spec_policy.h"
 #include "models/common/suffix.h"
+#include "seppia/kv.h"
 #include "seppia/vram.h"
 
 #include <algorithm>
@@ -269,11 +270,24 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
         throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
                                     spec_err);
     }
+    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    if (plan_in.draft_caps.neural_checkpoint_bytes > 0) {
+        std::size_t sealed_bytes = 0;
+        if (kv::is_sealed(runtime.kv_format()) && plan_in.spec.page_tokens > 0) {
+            const int tail_pages =
+                math::ceil_div(kv::k_seal_eff_tail_tokens, plan_in.spec.page_tokens);
+            sealed_bytes = static_cast<std::size_t>(tail_pages) * plan_in.spec.kv_page_bytes;
+        }
+        if (plan_in.spec.checkpoint_slots > 0 && opts.cache_is_enabled) {
+            plan_in.spec.checkpoint_bytes +=
+                sealed_bytes + plan_in.draft_caps.neural_checkpoint_bytes;
+        }
+    }
+    if (!opts.cache_is_enabled) plan_in.spec.checkpoint_slots = 0;
     if (opts.plan_recommended_max_slots > 0) {
         plan_in.spec.recommended_max_slots =
             std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);
     }
-    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
     plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
     plan_in.target_ctx_tokens = opts.target_ctx_tokens;
     plan_in.free_vram_bytes = opts.free_vram_bytes;
@@ -287,6 +301,7 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
     runtime.init_batch_pool(res.pool);
     if (drafter != nullptr) {
         drafter->init_slots(res.fitted_neural_slots, res.fitted_suffix_slots, runtime.stream());
+        drafter->init_slot_checkpoints(res.pool.checkpoint_slots);
     }
     return res;
 }
