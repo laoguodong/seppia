@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -673,6 +674,11 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         }
         return out;
     };
+    auto print_proposal = [](const char* label, const ProposeOut& out) {
+        std::fprintf(stderr, "  %s count=%d tokens=", label, out.cnt);
+        for (const int32_t token : out.toks) std::fprintf(stderr, " %d", token);
+        std::fprintf(stderr, "\n");
+    };
 
     std::size_t vram_i8_heap = 0;
     ProposeOut vram_i8_out{};
@@ -752,6 +758,19 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         }
         for (bool tree : {false, true}) {
             const auto v = run_propose(vdf, tree), h = run_propose(hdf, tree);
+            if (h.cnt != v.cnt || h.toks != v.toks) {
+                std::fprintf(stderr, "DFlash2 codebook load mismatch fmt=%d tree=%d\n",
+                             static_cast<int>(fmt), tree ? 1 : 0);
+                print_proposal("vram-graph", v);
+                print_proposal("host-graph", h);
+
+                DFlash2 v_eager(vs, ctx.facts, false, tmp.path(), shared, 64,
+                                ctx.stream.get());
+                DFlash2 h_eager(hs, ctx.facts, false, tmp.path(), shared, 64,
+                                ctx.stream.get());
+                print_proposal("vram-eager", run_propose(v_eager, tree));
+                print_proposal("host-eager", run_propose(h_eager, tree));
+            }
             SEPPIA_TEST_CHECK(h.cnt == v.cnt && h.toks == v.toks);
             if (tree) SEPPIA_TEST_CHECK(std::memcmp(&h.tree, &v.tree, sizeof(h.tree)) == 0);
             if (fmt == weights::DenseFormat::int8 && !tree) { vram_i8_heap = vdf.heap_bytes(); vram_i8_out = v; }
