@@ -133,7 +133,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
             }
         }
         return models::PrefillResult{
-            .last_logits_dev = req.wants_logits ? &dummy_logit_ : nullptr,
+            .last_logits_dev =
+                (req.wants_logits && allow_solo_logits_override) ? &dummy_logit_ : nullptr,
             .processed_tokens = static_cast<int>(req.tokens.size()),
             .cancelled = false,
         };
@@ -286,12 +287,17 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     const float* run_step_eager(int) override { return &dummy_logit_; }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::SpecStats run_spec_decode(const float*, int start_pos, int max_new_tokens,
-                                      const Sampling&, std::span<const int32_t> stop_ids,
-                                      draft::Drafter&,
+    models::SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
+                                      int max_new_tokens, const Sampling& sampling,
+                                      std::span<const int32_t> stop_ids, draft::Drafter& drafter,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel, std::span<const int32_t>,
+                                      CancelToken cancel, std::span<const int32_t> prompt_ids,
                                       const models::SpecRoundHook* hook) override {
+        ++solo_spec_calls;
+        if (on_run_spec_decode) {
+            return on_run_spec_decode(first_logits_dev, start_pos, max_new_tokens, sampling,
+                                      stop_ids, drafter, on_tokens, cancel, prompt_ids, hook);
+        }
         models::SpecStats st{};
         auto& s0 = slot_state_[0];
         int pos = start_pos;
@@ -347,7 +353,19 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     bool supports_logprobs() const noexcept override { return supports_logprobs_override; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return supports_paged_solo_spec_override;
+    }
     bool has_vision_override = false;
+    bool allow_solo_logits_override = true;
+    bool supports_paged_solo_spec_override = false;
+    int solo_spec_calls = 0;
+    std::function<models::SpecStats(const float*, int, int, const Sampling&,
+                                    std::span<const int32_t>, draft::Drafter&,
+                                    const std::function<bool(std::span<const int32_t>)>&,
+                                    CancelToken, std::span<const int32_t>,
+                                    const models::SpecRoundHook*)>
+        on_run_spec_decode;
     bool supports_logprobs_override = false;
     bool draft_prompt_pending = false;
     int draft_prompt_joins = 0;
@@ -1147,7 +1165,8 @@ void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     std::vector<int32_t> p1(35);
     for (int i = 0; i < 35; ++i) p1[static_cast<std::size_t>(i)] = 100 + i;
@@ -1323,7 +1342,9 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
         std::atomic<int> snaps{0}, restores{0};
-        engine::Loop loop(runtime, nullptr, store.get(), cfg, make_ops(*store, snaps, restores));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, store.get(), cfg,
+                                                         make_ops(*store, snaps, restores));
+        engine::Loop& loop = *loop_owner;
         SEPPIA_TEST_CHECK(loop.warm_prefix(warm_pfx, 101).parked);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
 
@@ -1338,7 +1359,9 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
         std::atomic<int> snaps{0}, restores{0};
-        engine::Loop loop(runtime, nullptr, reopened.get(), cfg, make_ops(*reopened, snaps, restores));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, reopened.get(), cfg,
+                                                         make_ops(*reopened, snaps, restores));
+        engine::Loop& loop = *loop_owner;
 
         std::vector<int32_t> q_warm = warm_pfx;
         q_warm.push_back(999);
@@ -1759,7 +1782,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 128;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         constexpr int k_prompt_len = 16;
         constexpr int k_gen_tokens = 24;
@@ -1834,7 +1858,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 128;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 2> emitted{};
         std::atomic<int> ready{0};
@@ -1885,7 +1910,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 16;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 8> emitted{};
         std::array<FinishReason, 8> finishes{};
@@ -1959,7 +1985,8 @@ void test_batch_draft_waits_for_slot0_prompt_ingest() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 16;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     std::thread long_prompt([&] {
         std::vector<int32_t> ids(1024);
@@ -2021,7 +2048,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<std::vector<int32_t>> prompts;
         for (int i = 0; i < 4; ++i) prompts.emplace_back(24, 10 + i);
@@ -2088,7 +2117,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<std::vector<int32_t>> prompts;
         prompts.emplace_back(90, 21);
@@ -2160,7 +2191,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         auto rgb = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, 128u);
         std::vector<std::vector<int32_t>> prompts;
@@ -2237,7 +2270,8 @@ void test_packed_burst_prefill_scheduling() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
         cfg.itl_target_ms = 50;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<int32_t> leader_out;
         std::thread t_leader([&] {
@@ -2352,7 +2386,9 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2428,7 +2464,9 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 512;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2507,7 +2545,8 @@ void test_loop_constrained_slot_disables_batch_draft() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     auto tc = std::make_shared<DormantThresholdConstraint>();
     tc->active = true;
@@ -2650,7 +2689,8 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     const std::vector<int32_t> close_seq = {701, 702, 703, 704, 705};
     std::vector<int32_t> emitted_a;
@@ -2716,7 +2756,8 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
             }
         }
     };
-    engine::Loop dev_loop(dev_rt, &dev_drafter, nullptr, cfg);
+    auto dev_loop_owner = std::make_unique<engine::Loop>(dev_rt, &dev_drafter, nullptr, cfg);
+    engine::Loop& dev_loop = *dev_loop_owner;
     std::vector<int32_t> dev_a;
     std::vector<int32_t> dev_b;
     auto run_dev = [&](int32_t tag, std::vector<int32_t>& out) {
@@ -3151,7 +3192,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 256, 256, 1, 0});
         std::atomic<int> corrupt_mismatch{0};
-        engine::Loop loop(runtime, nullptr, &store, cfg, make_ops(store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, &store, cfg,
+                                                         make_ops(store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         (void)loop.generate(Prompt{.ids = p_a, .tenant_ns = 10}, 2, Sampling{}, {}, sink);
         auto p_a_l1 = p_a;
@@ -3218,8 +3261,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 256, 256, 1, 0});
         std::atomic<int> corrupt_mismatch{0};
-        engine::Loop loop(runtime, nullptr, &reopened_store, cfg,
-                          make_ops(reopened_store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(
+            runtime, nullptr, &reopened_store, cfg, make_ops(reopened_store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         auto q_warm = p_warm_short;
         q_warm.push_back(555);
@@ -3273,7 +3317,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         const engine::LoopConfig zdr_cfg{.prefill_chunk_tokens = 128,
                                          .min_park_tokens = 32,
                                          .cache_isolation = tier::CacheIsolation::off};
-        engine::Loop loop(runtime, nullptr, &store, zdr_cfg, make_ops(store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, &store, zdr_cfg,
+                                                         make_ops(store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         SEPPIA_TEST_CHECK(!loop.warm_prefix(p_a, 10).parked);
         (void)loop.generate(Prompt{.ids = p_a, .tenant_ns = 10}, 2, Sampling{}, {}, sink);
@@ -3422,7 +3468,8 @@ void test_loop_terminal_finish_callback_false_matrix() {
         runtime.init_batch_pool({4, 128, 128, 2, 0});
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 64;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         const int32_t tag = 30 + static_cast<int32_t>(ci);
         const std::vector<int32_t> prompt = make_prompt(tag, tc.prompt_len);
@@ -3466,7 +3513,8 @@ void test_loop_terminal_finish_callback_false_matrix() {
     batch_rt.init_batch_pool({4, 128, 128, 2, 0});
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
-    engine::Loop batch_loop(batch_rt, nullptr, nullptr, cfg);
+    auto batch_loop_owner = std::make_unique<engine::Loop>(batch_rt, nullptr, nullptr, cfg);
+    engine::Loop& batch_loop = *batch_loop_owner;
 
     const std::vector<int32_t> p_stop = make_prompt(50, 24);
     const std::vector<int32_t> p_len = make_prompt(60, 24);
@@ -3673,6 +3721,455 @@ void test_loop_want_logprobs_without_top_k() {
     SEPPIA_TEST_CHECK(seen_lp.empty());
 }
 
+class PolicyTestDrafter final : public draft::Drafter {
+  public:
+    explicit PolicyTestDrafter(int max_draft_tokens = 4) : max_tokens_(max_draft_tokens) {}
+
+    draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+    bool has_taps() const noexcept override { return true; }
+    int max_tokens() const noexcept override { return max_tokens_; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xBEEFULL; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    draft::SlotCaps slot_caps() const noexcept override { return {8, 0, 0}; }
+    void init_slots(int neural_slots, int, Stream) override {
+        tags_.assign(static_cast<std::size_t>(std::max(1, neural_slots)), 0);
+    }
+    void reset_slot(int32_t slot_id, Stream) override {
+        if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < tags_.size()) {
+            tags_[static_cast<std::size_t>(slot_id)] = 0;
+        }
+    }
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                      const uint16_t*, Stream) override {
+        if (start_pos == 0 && !tokens.empty() && slot_id >= 0 &&
+            static_cast<std::size_t>(slot_id) < tags_.size()) {
+            tags_[static_cast<std::size_t>(slot_id)] = tokens[0];
+        }
+    }
+    void propose_slots(draft::Source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens, Stream) override {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto& ps = slots[i];
+            const int32_t tag =
+                (ps.slot_id >= 0 && static_cast<std::size_t>(ps.slot_id) < tags_.size())
+                    ? tags_[static_cast<std::size_t>(ps.slot_id)]
+                    : 0;
+            const bool should_match = match_tag_fn ? match_tag_fn(tag) : true;
+            const int k = std::min(ps.max_draft_tokens, max_tokens_);
+            out_counts[i] = k;
+            for (int j = 0; j < k; ++j) {
+                const int32_t expected = (tag * 10 + ps.token_pos + 1 + j) % 900 + 1;
+                out_tokens[i * static_cast<std::size_t>(slot_stride_tokens) +
+                           static_cast<std::size_t>(j)] = should_match ? expected : 999;
+                const float conf =
+                    (static_cast<std::size_t>(j) < step_confs.size()) ? step_confs[j] : 0.95f;
+                out_confs[i * static_cast<std::size_t>(slot_stride_tokens) +
+                          static_cast<std::size_t>(j)] = conf;
+            }
+        }
+    }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+    std::function<bool(int32_t)> match_tag_fn;
+    std::vector<float> step_confs;
+
+  private:
+    int max_tokens_ = 4;
+    std::vector<int32_t> tags_;
+};
+
+void test_loop_spec_gate_warm_hysteresis_and_request_reset() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 0;
+    spec.max_spec_verify_rows = 32;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.allow_solo_logits_override = false;
+    runtime.init_batch_pool({4, 128, 128, 0, 32});
+
+    std::atomic<bool> allow_tag33{false};
+    PolicyTestDrafter drafter(3);
+    drafter.init_slots(4, 0, nullptr);
+    drafter.match_tag_fn = [&allow_tag33](int32_t tag) noexcept {
+        return tag != 11 && (tag != 33 || allow_tag33.load(std::memory_order_acquire));
+    };
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
+
+    std::vector<int32_t> prompt_bad(20, 11);
+    const GenerateStats st_bad = loop.generate(
+        Prompt{.ids = prompt_bad}, 20, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st_bad.generated_tokens, 20);
+    SEPPIA_TEST_EQ(st_bad.spec_rounds, draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_EQ(st_bad.spec_accepted_tokens, 0);
+
+    std::vector<int32_t> prompt_good(20, 22);
+    const GenerateStats st_good = loop.generate(
+        Prompt{.ids = prompt_good}, 20, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st_good.generated_tokens, 20);
+    SEPPIA_TEST_CHECK(st_good.spec_rounds > 0);
+    SEPPIA_TEST_CHECK(st_good.spec_accepted_tokens > 0);
+
+    std::vector<int32_t> prompt_bad2(20, 33);
+    std::vector<int32_t> prompt_bad2_ext = prompt_bad2;
+    const GenerateStats st_bad2 = loop.generate(
+        Prompt{.ids = prompt_bad2}, 20, Sampling{.temperature = 0.0f}, {},
+        [&](std::span<const int32_t> toks) {
+            prompt_bad2_ext.insert(prompt_bad2_ext.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(st_bad2.spec_rounds, draft::k_spec_min_warm_rounds);
+
+    allow_tag33.store(true, std::memory_order_release);
+    prompt_bad2_ext.push_back(77);
+    const GenerateStats st_idle_reuse = loop.generate(
+        Prompt{.ids = prompt_bad2_ext}, 16, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st_idle_reuse.generated_tokens, 16);
+    SEPPIA_TEST_EQ(st_idle_reuse.reuse, ReuseMode::extend);
+    SEPPIA_TEST_CHECK(st_idle_reuse.spec_rounds > 0);
+    SEPPIA_TEST_CHECK(st_idle_reuse.spec_accepted_tokens > 0);
+}
+
+void test_loop_spec_gate_concurrent_slot_isolation() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 0;
+    spec.max_spec_verify_rows = 32;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.allow_solo_logits_override = false;
+    runtime.prefill_delay_ms = 2;
+    runtime.init_batch_pool({4, 128, 128, 0, 32});
+
+    PolicyTestDrafter drafter(3);
+    drafter.init_slots(4, 0, nullptr);
+    drafter.match_tag_fn = [](int32_t tag) noexcept { return tag == 30; };
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
+
+    GenerateStats st_bad{};
+    GenerateStats st_good{};
+    std::thread t_bad([&] {
+        std::vector<int32_t> p(24, 10);
+        st_bad = loop.generate(Prompt{.ids = p}, 24, Sampling{.temperature = 0.0f}, {},
+                               [](std::span<const int32_t>) { return true; });
+    });
+    std::thread t_good([&] {
+        std::vector<int32_t> p(24, 30);
+        st_good = loop.generate(Prompt{.ids = p}, 24, Sampling{.temperature = 0.0f}, {},
+                                [](std::span<const int32_t>) { return true; });
+    });
+    t_bad.join();
+    t_good.join();
+
+    SEPPIA_TEST_EQ(st_bad.generated_tokens, 24);
+    SEPPIA_TEST_EQ(st_bad.spec_accepted_tokens, 0);
+    SEPPIA_TEST_CHECK(st_bad.spec_rounds >= draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_CHECK(st_bad.spec_rounds < 20);
+
+    SEPPIA_TEST_EQ(st_good.generated_tokens, 24);
+    SEPPIA_TEST_CHECK(st_good.spec_rounds > 0);
+    SEPPIA_TEST_CHECK(st_good.spec_accepted_tokens > 0);
+}
+
+void test_loop_spec_gate_confidence_early_stop_cutoff() {
+    auto run_with_min_conf = [](float min_conf) {
+        models::BatchSpec spec{};
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 128;
+        spec.mapped_kv_pages = 128;
+        spec.max_neural_spec_slots = 4;
+        spec.max_suffix_spec_slots = 0;
+        spec.max_spec_verify_rows = 32;
+
+        FakeBatchRuntime runtime(spec);
+        runtime.allow_solo_logits_override = false;
+        runtime.init_batch_pool({4, 128, 128, 0, 32});
+        int max_drafts_seen = 0;
+        runtime.on_step_batch = [&](const models::BatchRequest& req) {
+            for (int i = 0; i < req.active_slots; ++i) {
+                max_drafts_seen =
+                    std::max(max_drafts_seen, req.slots[static_cast<std::size_t>(i)].draft_tokens);
+            }
+        };
+
+        PolicyTestDrafter drafter(4);
+        drafter.init_slots(4, 0, nullptr);
+        drafter.step_confs = {0.95f, 0.90f, 0.10f, 0.05f};
+        runtime.bind_drafter(&drafter);
+
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 64;
+        cfg.use_multi_slot_spec = true;
+        cfg.spec_policy.min_confidence = min_conf;
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
+
+        std::vector<int32_t> p(20, 44);
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = p}, 16, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st.generated_tokens, 16);
+        return max_drafts_seen;
+    };
+
+    const int default_max = run_with_min_conf(0.0f);
+    const int cutoff_max = run_with_min_conf(0.50f);
+    SEPPIA_TEST_CHECK(default_max > 2);
+    SEPPIA_TEST_EQ(cutoff_max, 2);
+}
+
+void test_loop_spec_gate_noisy_probe_confirm_with_clock() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 0;
+    spec.max_spec_verify_rows = 32;
+
+    std::atomic<int64_t> clock_us{1000000};
+    const auto base_tp = std::chrono::steady_clock::now();
+    engine::ClockFn mock_clock = [&clock_us, base_tp]() {
+        return base_tp + std::chrono::microseconds(clock_us.load(std::memory_order_acquire));
+    };
+
+    FakeBatchRuntime runtime(spec);
+    runtime.allow_solo_logits_override = false;
+    runtime.init_batch_pool({4, 128, 128, 0, 32});
+
+    int spec_step_idx = 0;
+    int plain_step_idx = 0;
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        const bool is_spec = req.is_spec_verify();
+        if (is_spec) {
+            ++spec_step_idx;
+            const int64_t step_us =
+                (spec_step_idx <= 8) ? ((spec_step_idx % 2 == 1) ? 20000 : 10000) : 17000;
+            clock_us.fetch_add(step_us, std::memory_order_acq_rel);
+        } else {
+            ++plain_step_idx;
+            clock_us.fetch_add(9090, std::memory_order_acq_rel);
+        }
+    };
+
+    PolicyTestDrafter drafter(1);
+    drafter.init_slots(4, 0, nullptr);
+    int propose_call = 0;
+    drafter.match_tag_fn = [&propose_call](int32_t) noexcept {
+        ++propose_call;
+        if (propose_call <= 8) return (propose_call % 2 == 1);
+        return true;
+    };
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg,
+                                                     engine::LoopHostOps{}, mock_clock);
+    engine::Loop& loop = *loop_owner;
+
+    std::vector<int32_t> p(20, 55);
+    const GenerateStats st = loop.generate(
+        Prompt{.ids = p}, 35, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st.generated_tokens, 35);
+    SEPPIA_TEST_EQ(plain_step_idx, draft::k_spec_default_plain_probe_rounds);
+    SEPPIA_TEST_CHECK(st.spec_rounds >= draft::k_spec_min_warm_rounds +
+                                            draft::k_spec_default_confirm_rounds);
+    SEPPIA_TEST_CHECK(st.spec_accepted_tokens > 0);
+}
+
+void test_loop_solo_spec_policy_pause_and_paged_run2_renewal() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 0;
+    spec.max_suffix_spec_slots = 4;
+    spec.max_spec_verify_rows = 32;
+
+    std::atomic<int64_t> clock_us{1000000};
+    const auto base_tp = std::chrono::steady_clock::now();
+    engine::ClockFn mock_clock = [&clock_us, base_tp]() {
+        return base_tp + std::chrono::microseconds(clock_us.load(std::memory_order_acquire));
+    };
+
+    FakeBatchRuntime runtime(spec);
+    runtime.supports_paged_solo_spec_override = true;
+    runtime.init_batch_pool({4, 128, 128, 0, 32});
+
+    std::atomic<int> accepted_drafts_per_round{1};
+    std::atomic<int> last_run_plain_steps{0};
+    std::atomic<bool> saw_non_identity_pages{false};
+
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        for (std::size_t i = 0; i < req.page_ids.size(); ++i) {
+            if (req.page_ids[i] != static_cast<int32_t>(i)) {
+                saw_non_identity_pages.store(true, std::memory_order_release);
+                break;
+            }
+        }
+    };
+
+    runtime.on_run_spec_decode =
+        [&](const float*, int start_pos, int max_new_tokens, const Sampling&,
+            std::span<const int32_t>, draft::Drafter&,
+            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
+            std::span<const int32_t>, const models::SpecRoundHook* hook) -> models::SpecStats {
+        SEPPIA_TEST_CHECK(hook != nullptr);
+        SEPPIA_TEST_CHECK(hook->spec_policy != nullptr);
+        SEPPIA_TEST_CHECK(hook->clock != nullptr);
+        draft::SpecPolicy* policy = hook->spec_policy;
+
+        models::SpecStats st{};
+        int pos = start_pos;
+        int plain_steps = 0;
+        const int32_t first_tok = 100;
+        (void)on_tokens(std::span<const int32_t>(&first_tok, 1));
+        st.generated_tokens = 1;
+
+        while (st.generated_tokens < max_new_tokens) {
+            const int rem = max_new_tokens - st.generated_tokens;
+            const int max_verify = std::min(4, rem);
+            if (hook->before_round && !hook->before_round(pos, max_verify)) break;
+
+            const bool want_spec = policy->should_speculate() && (max_verify > 1);
+            const auto t0 = hook->clock();
+            int emitted = 1;
+            int accepted_drafts = 0;
+            if (want_spec) {
+                const int k_draft = policy->choose_draft_depth(std::min(3, max_verify - 1));
+                accepted_drafts =
+                    std::min(k_draft, accepted_drafts_per_round.load(std::memory_order_acquire));
+                emitted = 1 + accepted_drafts;
+                clock_us.fetch_add(18660, std::memory_order_acq_rel);
+                const auto t1 = hook->clock();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                policy->observe_spec_round(k_draft, accepted_drafts, ms);
+                ++st.rounds;
+                st.accepted_tokens += accepted_drafts;
+            } else {
+                ++plain_steps;
+                clock_us.fetch_add(5310, std::memory_order_acq_rel);
+                const auto t1 = hook->clock();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                policy->observe_plain_round(1, ms);
+            }
+
+            std::array<int32_t, 4> toks{};
+            for (int i = 0; i < emitted; ++i) {
+                toks[static_cast<std::size_t>(i)] = 100 + ((pos + i) % 500);
+            }
+            const auto span =
+                std::span<const int32_t>(toks.data(), static_cast<std::size_t>(emitted));
+            (void)on_tokens(span);
+            pos += emitted;
+            st.generated_tokens += emitted;
+            if (hook->after_round && !hook->after_round(pos, span)) break;
+        }
+        last_run_plain_steps.store(plain_steps, std::memory_order_release);
+        st.finish = FinishReason::length;
+        return st;
+    };
+
+    PolicyTestDrafter drafter(3);
+    drafter.init_slots(0, 4, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg,
+                                                     engine::LoopHostOps{}, mock_clock);
+    engine::Loop& loop = *loop_owner;
+
+    accepted_drafts_per_round.store(1, std::memory_order_release);
+    std::vector<int32_t> prompt1(32, 11);
+    const GenerateStats st1 = loop.generate(
+        Prompt{.ids = prompt1}, 40, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 1);
+    SEPPIA_TEST_EQ(st1.generated_tokens, 40);
+    SEPPIA_TEST_EQ(st1.spec_rounds, draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_CHECK(last_run_plain_steps.load(std::memory_order_acquire) >
+                      draft::k_spec_default_plain_probe_rounds);
+    SEPPIA_TEST_CHECK(!saw_non_identity_pages.load(std::memory_order_acquire));
+
+    accepted_drafts_per_round.store(1, std::memory_order_release);
+    std::vector<int32_t> prompt2(32, 22);
+    const GenerateStats st2 = loop.generate(
+        Prompt{.ids = prompt2}, 40, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(saw_non_identity_pages.load(std::memory_order_acquire));
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 2);
+    SEPPIA_TEST_EQ(st2.generated_tokens, 40);
+    SEPPIA_TEST_EQ(st2.spec_rounds, draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_CHECK(st2.spec_accepted_tokens == draft::k_spec_min_warm_rounds);
+
+    accepted_drafts_per_round.store(3, std::memory_order_release);
+    std::vector<int32_t> prompt3(32, 33);
+    const GenerateStats st3 = loop.generate(
+        Prompt{.ids = prompt3}, 41, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 3);
+    SEPPIA_TEST_EQ(st3.generated_tokens, 41);
+    SEPPIA_TEST_EQ(st3.spec_rounds, 10);
+    SEPPIA_TEST_EQ(st3.spec_accepted_tokens, 30);
+    SEPPIA_TEST_EQ(last_run_plain_steps.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -3705,5 +4202,10 @@ int main() {
         test_loop_terminal_finish_callback_false_matrix();
         test_loop_checkpoint_all_kv_formats();
         test_loop_want_logprobs_without_top_k();
+        test_loop_spec_gate_warm_hysteresis_and_request_reset();
+        test_loop_spec_gate_concurrent_slot_isolation();
+        test_loop_spec_gate_confidence_early_stop_cutoff();
+        test_loop_spec_gate_noisy_probe_confirm_with_clock();
+        test_loop_solo_spec_policy_pause_and_paged_run2_renewal();
     });
 }

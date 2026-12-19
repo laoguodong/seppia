@@ -55,24 +55,6 @@ constexpr std::size_t k_stream_min_bytes = std::size_t{256} << 10;
 constexpr std::size_t k_huge_page_bytes = std::size_t{2} << 20;
 
 #if defined(__x86_64__) || defined(_M_X64)
-bool detect_avx2() noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return false;
-    __cpuid(regs, 1);
-    const bool osxsave = (regs[2] & (1 << 27)) != 0;
-    const bool avx = (regs[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx) return false;
-    if ((_xgetbv(0) & 0x6ULL) != 0x6ULL) return false;
-    __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 5)) != 0;
-#else
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-}
-
 #if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #else
@@ -661,7 +643,7 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept {
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    static const bool has_avx2 = detect_avx2();
+    static const bool has_avx2 = probe_cpu_features().has_avx2;
     auto* d = static_cast<std::byte*>(dst);
     const auto* s = static_cast<const std::byte*>(src);
     if (has_avx2) copy_nt_avx2(d, s, bytes);
@@ -789,9 +771,20 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
             if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                 const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-                const std::size_t inactive_file =
-                    read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
-                const std::size_t used = cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                const fs::path stat_path = dir / "memory.stat";
+                const std::size_t inactive_file = read_cgroup_stat_field(stat_path, "inactive_file");
+                const std::size_t active_file = read_cgroup_stat_field(stat_path, "active_file");
+                const std::size_t file_dirty = read_cgroup_stat_field(stat_path, "file_dirty");
+                const std::size_t file_wb = read_cgroup_stat_field(stat_path, "file_writeback");
+                const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+                const std::size_t file_cache =
+                    inactive_file <= max_sz - active_file ? inactive_file + active_file : max_sz;
+                const std::size_t unreclaim =
+                    file_dirty <= max_sz - file_wb ? file_dirty + file_wb : max_sz;
+                const std::size_t reclaim_file =
+                    file_cache > unreclaim ? file_cache - unreclaim : std::size_t{0};
+                const std::size_t used =
+                    cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                 const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
                 cap.available_bytes = std::min(cap.available_bytes, avail);
             }

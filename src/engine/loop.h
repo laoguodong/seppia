@@ -53,6 +53,7 @@ struct LoopConfig {
     int itl_target_ms = 0;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
+    draft::SpecPolicyConfig spec_policy{};
 };
 
 struct LoopStats {
@@ -261,7 +262,7 @@ class Loop {
                               const models::BatchResult& batch_result, bool used_spec,
                               int batch_tree_nodes, bool record_taps, int max_neural_slots,
                               int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
-                              int stride_tokens);
+                              int stride_tokens, double step_round_ms);
     void launch_next_batch_draft(std::span<const std::size_t> surviving_active_indices,
                                  int max_neural_slots, int max_suffix_slots, int max_verify_rows,
                                  int drafter_max_tokens, int stride_tokens);
@@ -310,6 +311,7 @@ class Loop {
 
     models::BatchSpec batch_spec_{};
     draft::DraftPolicy batch_draft_policy_{};
+    draft::BatchSpecGate spec_gate_{};
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;

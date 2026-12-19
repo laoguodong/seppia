@@ -12,6 +12,7 @@
 #include "seppia/weights_policy.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace seppia::draft {
+class SpecPolicy;
+}
 
 namespace seppia::models {
 
@@ -101,6 +106,8 @@ struct PrefillRequest {
 struct SpecRoundHook {
     std::function<bool(int pos_tokens, int max_verify_tokens)> before_round;
     std::function<bool(int new_pos_tokens, std::span<const int32_t> committed_tokens)> after_round;
+    draft::SpecPolicy* spec_policy = nullptr;
+    std::function<std::chrono::steady_clock::time_point()> clock;
 };
 
 struct PrefillResult {
@@ -261,6 +268,7 @@ class ModelRuntime {
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
+    virtual SpillStats spill_stats() const noexcept { return {}; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
