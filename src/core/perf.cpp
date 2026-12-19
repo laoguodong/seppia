@@ -127,7 +127,7 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
                             static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
     }
     if (s.has_spill) {
-        line += std::format(" spill_mode={} spill_hit={:.1f}% cpu_misses={} promotions={} m_cross={}",
+        line += fmt::format(" spill_mode={} spill_hit={:.1f}% cpu_misses={} promotions={} m_cross={}",
                             s.spill_mode, s.spill_hit_pct, s.spill_cpu_misses, s.spill_promotions,
                             s.spill_crossover_tokens);
     }
