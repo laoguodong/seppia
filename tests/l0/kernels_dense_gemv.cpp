@@ -1784,6 +1784,82 @@ bool test_dequant_int8_rows(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_s8tc_q8_0_dequant_1pass(const GpuContext& ctx, Rng& rng) {
+    using F = weights::DenseFormat;
+    bool ok = true;
+    for (const auto& [rows, cols] :
+         std::initializer_list<std::pair<int, int>>{{70, 2048}, {260, 8192}, {4096, 256}}) {
+        const DenseMat m = make_dense(rng, rows, cols, F::q8_0, 0.35);
+        DeviceArray<uint8_t> d_packed;
+        const weights::Dense w = repack_s8tc(ctx, m, d_packed);
+
+        DeviceArray<uint8_t> d_fp8(sz(rows, cols));
+        DeviceArray<float> d_fp8_s(sz(rows));
+        dense::dequant_fp8_rows(w, d_fp8.get(), d_fp8_s.get(), ctx.stream.get());
+        DeviceArray<int8_t> d_i8(sz(rows, cols));
+        DeviceArray<float> d_i8_s(sz(rows));
+        dense::dequant_int8_rows(w, d_i8.get(), d_i8_s.get(), ctx.stream.get());
+        ctx.sync();
+
+        const auto h_fp8 = d_fp8.download();
+        const auto h_fp8_s = d_fp8_s.download();
+        const auto h_i8 = d_i8.download();
+        const auto h_i8_s = d_i8_s.download();
+
+        std::vector<float> got_fp8(sz(rows, cols));
+        bool i8_ok = true;
+        double i8_max_err = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            const double bar = 0.51 * static_cast<double>(h_i8_s[sz(r)]) + 1e-4;
+            for (int c = 0; c < cols; ++c) {
+                const std::size_t idx = sz(r, cols) + sz(c);
+                got_fp8[idx] = fp8_e4m3_to_f32(h_fp8[idx]) * h_fp8_s[sz(r)];
+                const double err =
+                    std::fabs(static_cast<double>(h_i8[idx]) * h_i8_s[sz(r)] - m.ref_vals[idx]);
+                i8_max_err = std::max(i8_max_err, err);
+                if (err > bar + 0.01 * std::fabs(m.ref_vals[idx])) i8_ok = false;
+            }
+        }
+        char what[96];
+        std::snprintf(what, sizeof(what), "s8tc_q8_0_1pass fp8 [%d,%d]", rows, cols);
+        ok &= OracleCheck{what, 0.1, 0.06, 0.05}(got_fp8, m.ref_vals);
+        std::printf("%s s8tc_q8_0_1pass int8 [%d,%d]: max_err=%.6f\n", i8_ok ? "PASS" : "FAIL",
+                    rows, cols, i8_max_err);
+        ok &= i8_ok;
+    }
+    {
+        constexpr int rows = 32;
+        constexpr int cols = 256;
+        const std::vector<uint8_t> h_zero(dense::s8tc_matrix_bytes(F::q8_0, rows, cols), 0u);
+        DeviceArray<uint8_t> d_zero(h_zero.size());
+        d_zero.upload(h_zero);
+        const weights::Dense w{.data = d_zero.get(),
+                               .rows = rows,
+                               .cols = cols,
+                               .format = F::q8_0,
+                               .layout = weights::DenseLayout::s8tc_16x32};
+        DeviceArray<uint8_t> d_fp8(sz(rows, cols));
+        DeviceArray<float> d_fp8_s(sz(rows));
+        dense::dequant_fp8_rows(w, d_fp8.get(), d_fp8_s.get(), ctx.stream.get());
+        DeviceArray<int8_t> d_i8(sz(rows, cols));
+        DeviceArray<float> d_i8_s(sz(rows));
+        dense::dequant_int8_rows(w, d_i8.get(), d_i8_s.get(), ctx.stream.get());
+        ctx.sync();
+        const auto h_fp8 = d_fp8.download();
+        const auto h_fp8_s = d_fp8_s.download();
+        const auto h_i8 = d_i8.download();
+        const auto h_i8_s = d_i8_s.download();
+        bool zero_ok = true;
+        for (float s : h_fp8_s) zero_ok &= (s == 0.0f);
+        for (float s : h_i8_s) zero_ok &= (s == 0.0f);
+        for (uint8_t q : h_fp8) zero_ok &= (q == 0u);
+        for (int8_t q : h_i8) zero_ok &= (q == 0);
+        std::printf("%s s8tc_q8_0_1pass all-zero [%d,%d]\n", zero_ok ? "PASS" : "FAIL", rows, cols);
+        ok &= zero_ok;
+    }
+    return ok;
+}
+
 bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
     using F = weights::DenseFormat;
     bool ok = true;
@@ -2574,6 +2650,116 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+void run_mx_decode_bench(const GpuContext& ctx) {
+    using F = weights::DenseFormat;
+    struct ShapeCase {
+        const char* name;
+        F fmt;
+        int rows;
+        int cols;
+        bool pair;
+    };
+    const ShapeCase shapes[] = {
+        {"NC-latent_dn", F::mxfp8, 768, 3072, false},
+        {"NC-latent_up", F::mxfp8, 3072, 768, false},
+        {"NC-qkv", F::mxfp8, 4608, 3072, false},
+        {"NC-o_proj", F::mxfp8, 3072, 4096, false},
+        {"NC-sh_gu", F::mxfp8, 4096, 3072, true},
+        {"Q4-gdn_ba", F::mxfp8, 64, 2048, false},
+        {"Q4-o_proj", F::mxfp8, 2048, 4096, false},
+        {"Q4-sh_gu", F::mxfp8, 512, 2048, true},
+        {"Q4-nvfp4-o", F::nvfp4, 2048, 4096, false},
+        {"Q4-nvfp4-gu", F::nvfp4, 512, 2048, true},
+    };
+    const int ms[] = {1, 2, 3, 4, 8};
+    Rng rng(0x20261219ULL);
+    gpu::Paths paths = ctx.paths;
+    paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+    cuda::Event ev0 = cuda::Event::create(0);
+    cuda::Event ev1 = cuda::Event::create(0);
+    const std::size_t target_pool =
+        std::max<std::size_t>(160ULL << 20, static_cast<std::size_t>(ctx.facts.l2_bytes) * 3u);
+
+    std::printf("\n=== Cold-L2 MX Decode Graph (sms=%d, L2=%.0f MiB) ===\n", ctx.facts.sms,
+                static_cast<double>(ctx.facts.l2_bytes) / (1024.0 * 1024.0));
+    std::printf("%-14s | fmt   |  rows x  cols |  M=1   |  M=2   |  M=3   |  M=4   |  M=8   (us)\n",
+                "name");
+
+    for (const ShapeCase& sc : shapes) {
+        const std::size_t w_bytes_one =
+            (sc.fmt == F::nvfp4)
+                ? (static_cast<std::size_t>(sc.rows) * (sc.cols / 2))
+                : (static_cast<std::size_t>(sc.rows) * sc.cols);
+        const std::size_t s_bytes_one =
+            (sc.fmt == F::nvfp4)
+                ? (static_cast<std::size_t>(sc.rows) * (sc.cols / 16))
+                : (static_cast<std::size_t>(sc.rows) * (sc.cols / 32));
+        const std::size_t mat_bytes = (w_bytes_one + s_bytes_one) * (sc.pair ? 2u : 1u);
+        const int n_rot = std::clamp<int>(static_cast<int>((target_pool + mat_bytes - 1) / mat_bytes),
+                                          2, 64);
+
+        DeviceArray<uint8_t> d_wg(static_cast<std::size_t>(n_rot) * w_bytes_one);
+        DeviceArray<uint8_t> d_sg(static_cast<std::size_t>(n_rot) * s_bytes_one);
+        DeviceArray<uint8_t> d_wu(sc.pair ? static_cast<std::size_t>(n_rot) * w_bytes_one : 16u);
+        DeviceArray<uint8_t> d_su(sc.pair ? static_cast<std::size_t>(n_rot) * s_bytes_one : 16u);
+        d_wg.poison(0x3C, ctx.stream.get());
+        d_sg.poison(0x7F, ctx.stream.get());
+        if (sc.pair) {
+            d_wu.poison(0x3C, ctx.stream.get());
+            d_su.poison(0x7F, ctx.stream.get());
+        }
+
+        const auto h_x = randn_bf16(rng, sz(8, sc.cols), 0.5);
+        DeviceArray<uint16_t> d_x(to_bf16(h_x));
+        DeviceArray<uint16_t> d_y(sz(8, sc.rows));
+        const std::size_t ws_b =
+            dense::mx_mma_scratch_bytes(sc.rows, sc.cols, 8, ctx.facts, sc.pair);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_b, 256u));
+        const dense::MxMmaWorkspace mws{ws_b > 0 ? d_ws.get() : nullptr, ws_b};
+
+        double us[5] = {};
+        for (int mi = 0; mi < 5; ++mi) {
+            const int m = ms[mi];
+            cuda::Graph g;
+            g.capture(ctx.stream.get(), [&] {
+                for (int r = 0; r < n_rot; ++r) {
+                    weights::Dense wg{};
+                    wg.data = d_wg.get() + static_cast<std::size_t>(r) * w_bytes_one;
+                    wg.scales = d_sg.get() + static_cast<std::size_t>(r) * s_bytes_one;
+                    wg.rows = sc.rows;
+                    wg.cols = sc.cols;
+                    wg.format = sc.fmt;
+                    wg.global_scale = 1.0f;
+                    if (sc.pair) {
+                        weights::Dense wu = wg;
+                        wu.data = d_wu.get() + static_cast<std::size_t>(r) * w_bytes_one;
+                        wu.scales = d_su.get() + static_cast<std::size_t>(r) * s_bytes_one;
+                        dense::mx_mma_gate_up_bf16(d_x.get(), m, wg, wu, d_y.get(), ctx.facts,
+                                                   paths, ctx.stream.get(), mws);
+                    } else {
+                        dense::mx_mma_bf16(d_x.get(), m, wg, d_y.get(), ctx.facts, paths,
+                                           ctx.stream.get(), mws);
+                    }
+                }
+            });
+            g.instantiate(ctx.stream.get());
+            for (int w = 0; w < 3; ++w) g.launch(ctx.stream.get());
+            constexpr int k_iters = 12;
+            ev0.record(ctx.stream.get());
+            for (int it = 0; it < k_iters; ++it) g.launch(ctx.stream.get());
+            ev1.record(ctx.stream.get());
+            cuda::sync_diagnostic(ev1);
+            float ms_el = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms_el, ev0.get(), ev1.get()));
+            us[mi] = static_cast<double>(ms_el) * 1000.0 / (k_iters * n_rot);
+        }
+        const auto fn = weights::name_of(sc.fmt);
+        std::printf("%-14s | %-5.*s | %5d x %5d | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f\n",
+                    sc.name, static_cast<int>(fn.size()), fn.data(), sc.rows, sc.cols, us[0], us[1],
+                    us[2], us[3], us[4]);
+    }
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_gemv", [] {
@@ -2582,6 +2768,7 @@ int main() {
         if (env_enabled("SEPPIA_GEMV_BENCH")) { run_dense_bench(ctx, false); return; }
         if (env_enabled("SEPPIA_S8TC_BENCH")) { run_dense_bench(ctx, true); return; }
         if (env_enabled("SEPPIA_DENSE_ROOFLINE_MATRIX")) { run_bf16_roofline_matrix(ctx); return; }
+        if (env_enabled("SEPPIA_MX_DECODE_BENCH")) { run_mx_decode_bench(ctx); return; }
         if (env_enabled("SEPPIA_DENSE_MX_S8TC_ONLY")) {
             Rng rng_only(20261201);
             SEPPIA_TEST_CHECK(test_s8tc_16x32(ctx, rng_only));
@@ -2692,6 +2879,7 @@ int main() {
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
         ok &= test_w8a8_gemm(ctx, rng);
         ok &= test_dequant_int8_rows(ctx, rng);
+        ok &= test_s8tc_q8_0_dequant_1pass(ctx, rng);
 
         Rng q23_rng(20261230);
         for (F fmt : {F::q2_k, F::q3_k}) {
