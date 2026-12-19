@@ -891,7 +891,7 @@ void test_drafter_checkpoint_lifecycle() {
             incomplete_drafter.save_slot_checkpoint(1, 0, 64, nullptr);
             incomplete_drafter.reset_slot(0, nullptr);
         }});
-    (void)incomplete_loop.generate(Prompt{.ids = prompt_a}, 0, Sampling{}, {},
+    (void)incomplete_loop.generate(checkpoint_prompt(prompt_a), 0, Sampling{}, {},
                                    [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_CHECK(incomplete_drafter.checkpoint_save_calls >= 1);
     incomplete_drafter.invalidate_slot_checkpoints();
