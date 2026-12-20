@@ -29,6 +29,38 @@ __device__ __forceinline__ int dp4a_u4(uint4 a, uint4 b) {
     return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
 }
 
+__device__ __forceinline__ int32_t pdl_ro_i32(const int32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(p);
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pdl_ro_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_u32(p);
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float pdl_ro_f32(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_f32(p);
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float2 pdl_ro_f32x2(const float2* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_f32x2(p);
+#else
+    return __ldg(p);
+#endif
+}
+
 struct alignas(16) S8tcWorklist {
     int32_t n_active;
     int32_t pad[3];

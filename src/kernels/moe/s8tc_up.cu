@@ -284,6 +284,17 @@ __device__ __forceinline__ void build_s8tc_wl_warp0_fused(
     }
 }
 
+__global__ void __launch_bounds__(32)
+s8tc_build_worklist_kernel(const int32_t* __restrict__ idx, int nslots, int top_k,
+                           S8tcWorklist* __restrict__ wl) {
+    __shared__ int s_uexp[k_s8tc_m1_max_slots];
+    __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
+    __shared__ int s_nuniq;
+    pdl_wait();
+    build_s8tc_worklist_warp0(idx, nslots, top_k, s_uexp, s_umask, &s_nuniq, wl, nullptr);
+    pdl_trigger();
+}
+
 __global__ void __launch_bounds__(256)
 s8tc_build_worklist_wide_kernel(const int32_t* __restrict__ idx, int nslots, int top_k,
                                 S8tcWorklist* __restrict__ wl) {
@@ -313,13 +324,13 @@ __device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_stri
         auto load_b = [&](int, int xb, uint32_t& b0, uint32_t& b1) {
             if (off_g0 >= 0) {
                 const int idx_q = off_g0 + xb * 8;
-                b0 = x_qs[idx_q];
-                b1 = x_qs[idx_q + 4];
+                b0 = pdl_ro_u32(x_qs + idx_q);
+                b1 = pdl_ro_u32(x_qs + idx_q + 4);
             }
         };
         auto load_ds = [&](int, int xb, float2& xd0, float2& xd1) {
-            xd0 = (off_00 >= 0) ? x_ds[off_00 + xb] : make_float2(0.0f, 0.0f);
-            xd1 = (off_10 >= 0) ? x_ds[off_10 + xb] : make_float2(0.0f, 0.0f);
+            xd0 = (off_00 >= 0) ? pdl_ro_f32x2(x_ds + off_00 + xb) : make_float2(0.0f, 0.0f);
+            xd1 = (off_10 >= 0) ? pdl_ro_f32x2(x_ds + off_10 + xb) : make_float2(0.0f, 0.0f);
         };
 #pragma unroll 1
         for (int sb = sb_begin; sb < sb_end; ++sb) {
@@ -391,17 +402,17 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
         (void)idx;
         (void)nslots;
         (void)top_k;
-        if (u >= pdl_load_gpu_relaxed_i32(&wl->n_active)) {
+        if (u >= pdl_ro_i32(&wl->n_active)) {
             pdl_trigger();
             return;
         }
-        cnt = pdl_load_gpu_relaxed_i32(&wl->exp_cnt[u]);
+        cnt = pdl_ro_i32(&wl->exp_cnt[u]);
         if (cnt <= 0) {
             pdl_trigger();
             return;
         }
-        e = pdl_load_gpu_relaxed_i32(&wl->uexp[u]);
-        start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
+        e = pdl_ro_i32(&wl->uexp[u]);
+        start = pdl_ro_i32(&wl->exp_start[u]);
     } else {
         __shared__ int s_uexp[k_s8tc_m1_max_slots];
         __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
@@ -464,9 +475,9 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
         if constexpr (!k_fuse_wl) {
             if (tid < m_chunk) {
                 const int pos = start + chunk + tid;
-                s_tok[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_tok[pos]);
+                s_tok[tid] = pdl_ro_i32(&wl->sorted_tok[pos]);
                 if (!k_emit_q8 || delta_gu != nullptr) {
-                    s_slot[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[pos]);
+                    s_slot[tid] = pdl_ro_i32(&wl->sorted_slot[pos]);
                 }
             }
         } else {
@@ -1022,20 +1033,28 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
         });
         return;
     }
-    static const bool no_fuse_wl = []() {
+    static const int no_fuse_override = []() {
         const char* v = std::getenv("SEPPIA_S8TC_NO_FUSE_WL");
-        return v != nullptr &&
-               (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+        if (v == nullptr || v[0] == '\0') return -1;
+        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 1;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        return -1;
     }();
     const int nslots = m * shape.top_k;
-    const bool wide = (nslots > k_s8tc_m1_max_slots) || no_fuse_wl;
+    const bool wide = (nslots > k_s8tc_m1_max_slots);
+    const bool skip_fuse_wl =
+        wide || (no_fuse_override >= 0 ? (no_fuse_override == 1)
+                                       : (policy.sms > 0 && policy.sms <= 32));
     if (wide) {
         CUDA_CHECK(pdl_launch(s8tc_build_worklist_wide_kernel, dim3(1), dim3(256), 0, stream,
+                              policy.pdl, idx, nslots, shape.top_k, s.wl));
+    } else if (skip_fuse_wl) {
+        CUDA_CHECK(pdl_launch(s8tc_build_worklist_kernel, dim3(1), dim3(32), 0, stream,
                               policy.pdl, idx, nslots, shape.top_k, s.wl));
     }
     dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
         constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if (wide) {
+        if (skip_fuse_wl) {
             launch_up_s8tc_persistent_fmt<k_f, true, false>(
                 s, nullptr, x_qs, x_ds, m, w13, split, shape.softcap_act, policy.l2_evict_first,
                 policy.pdl, policy.sms, shape, nullptr, delta_gu, stream);

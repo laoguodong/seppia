@@ -1029,7 +1029,8 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
         if (need <= k_q8_partial_floats) split_s = 4;
     }
     const unsigned mtile_gy = static_cast<unsigned>((m + 3) / 4);
-    const bool use_mtile4 = (split_s == 1) && (m >= 4 && m <= k_max_batch_decode_m && n_blks == 8);
+    const bool use_mtile4 = (split_s == 1) && (m >= 4 && m <= k_max_batch_decode_m && n_blks == 8) &&
+                            (eff_sms > (n_qblk >> 1));
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
         if (use_mtile4) {
@@ -1229,11 +1230,11 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
         k_q8_partial_floats / (static_cast<std::size_t>(k_max_batch_decode_m) * 16u));
     const int max_sk =
         std::min({16, std::max(1, n_blks / 16), std::max(1, max_partial_tiles / n_tiles)});
-    const int target_ctas = (m == 1) ? (eff_sms * 2) : (eff_sms * 3);
+    const int target_ctas = (m == 1 || eff_sms <= 32) ? (eff_sms * 2) : (eff_sms * 3);
     int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
     if (split_k == 1 && max_sk >= 2) split_k = 2;
-    const bool use_16w = (m > 1 && m <= k_max_batch_decode_m) && ((n_blks / split_k) >= 16) &&
-                         (n_tiles * split_k <= eff_sms * 3);
+    const bool use_16w = (m > 1 && m <= k_max_batch_decode_m && eff_sms > 32) &&
+                         ((n_blks / split_k) >= 16) && (n_tiles * split_k <= eff_sms * 3);
     SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *
                          static_cast<std::size_t>(m) * 16u <=
                      k_q8_partial_floats,
