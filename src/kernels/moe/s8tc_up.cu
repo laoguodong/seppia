@@ -1,12 +1,12 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "kernels/moe/s8tc_device.cuh"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -1033,18 +1033,10 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
         });
         return;
     }
-    static const int no_fuse_override = []() {
-        const char* v = std::getenv("SEPPIA_S8TC_NO_FUSE_WL");
-        if (v == nullptr || v[0] == '\0') return -1;
-        if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return 1;
-        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
-        return -1;
-    }();
+    static const std::optional<bool> no_fuse_override = env::flag("SEPPIA_S8TC_NO_FUSE_WL");
     const int nslots = m * shape.top_k;
     const bool wide = (nslots > k_s8tc_m1_max_slots);
-    const bool skip_fuse_wl =
-        wide || (no_fuse_override >= 0 ? (no_fuse_override == 1)
-                                       : (policy.sms > 0 && policy.sms <= 32));
+    const bool skip_fuse_wl = wide || no_fuse_override.value_or(policy.sms > 0 && policy.sms <= 32);
     if (wide) {
         CUDA_CHECK(pdl_launch(s8tc_build_worklist_wide_kernel, dim3(1), dim3(256), 0, stream,
                               policy.pdl, idx, nslots, shape.top_k, s.wl));

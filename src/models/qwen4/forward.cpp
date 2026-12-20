@@ -65,16 +65,17 @@ struct FwdProf {
     static constexpr int k_max_rows = 16;
     bool active = false;
     bool inited = false;
+    bool truncated = false;
     int cur_rows = 0;
     int n_ev = 0;
-    std::array<cudaEvent_t, k_max_ev> ev{};
+    std::array<cuda::Event, k_max_ev> ev{};
     std::array<int, k_max_ev> bkt{};
     std::array<double, fp_count> sum[k_max_rows + 1]{};
     std::array<int, k_max_rows + 1> cnt{};
 
     void ensure_init() {
         if (inited) return;
-        for (int i = 0; i < k_max_ev; ++i) CUDA_CHECK(cudaEventCreate(&ev[i]));
+        for (int i = 0; i < k_max_ev; ++i) ev[i] = cuda::Event::create(cudaEventDefault);
         inited = true;
     }
     void begin(int rows, cudaStream_t s) {
@@ -84,16 +85,21 @@ struct FwdProf {
         }
         ensure_init();
         active = true;
+        truncated = false;
         cur_rows = rows;
         n_ev = 0;
         bkt[0] = -1;
-        CUDA_CHECK(cudaEventRecord(ev[0], s));
+        ev[0].record(s);
         n_ev = 1;
     }
     void mark(int bucket, cudaStream_t s) {
-        if (!active || n_ev >= k_max_ev) return;
+        if (!active) return;
+        if (n_ev >= k_max_ev) {
+            truncated = true;
+            return;
+        }
         bkt[n_ev] = bucket;
-        CUDA_CHECK(cudaEventRecord(ev[n_ev], s));
+        ev[n_ev].record(s);
         ++n_ev;
     }
     void end(cudaStream_t s) {
@@ -102,10 +108,19 @@ struct FwdProf {
             return;
         }
         (void)s;
-        CUDA_CHECK(cudaEventSynchronize(ev[n_ev - 1]));
+        cuda::sync_diagnostic(ev[n_ev - 1]);
+        if (truncated) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "fwd_prof(rows=%d): sample omitted after %d CUDA events", cur_rows,
+                          k_max_ev);
+            active = false;
+            log::info(buf);
+            return;
+        }
         for (int i = 1; i < n_ev; ++i) {
             float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ev[i - 1], ev[i]));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev[i - 1].get(), ev[i].get()));
             const int b = bkt[i];
             if (b >= 0 && b < fp_count) sum[cur_rows][b] += static_cast<double>(ms);
         }
@@ -136,7 +151,7 @@ inline bool fp_enabled() noexcept {
 }
 
 inline FwdProf& fp_state() noexcept {
-    static FwdProf s{};
+    static thread_local FwdProf s{};
     return s;
 }
 

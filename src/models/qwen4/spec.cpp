@@ -1098,7 +1098,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                          stream_.get());
         }
         if (stage_prof) {
-            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            cuda::sync_download(stream_.get());
             sp_commit_ms += std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - sp_commit_t0)
                                 .count();
@@ -1156,7 +1156,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
         if (stage_prof) {
-            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            cuda::sync_download(stream_.get());
             sp_adv_ms += std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - sp_adv_t0)
                              .count();
