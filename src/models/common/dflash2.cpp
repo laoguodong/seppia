@@ -55,7 +55,7 @@ struct Qwen4SegSpec {
     };
 
     static bool enabled(int valid_vocab) noexcept {
-        return (env::integer_or("SEPPIA_DFLASH2_SEGMENTS", 1) != 0) &&
+        return (env::integer_or("SEPPIA_DFLASH2_SEGMENTS", 0) != 0) &&
                (valid_vocab >= 248080) && ((valid_vocab & 15) == 0) &&
                (k_cjk_full_end + 4096 < valid_vocab);
     }
