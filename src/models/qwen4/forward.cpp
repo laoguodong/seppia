@@ -125,7 +125,7 @@ struct FwdProf {
                 std::snprintf(buf + off, sizeof(buf) - static_cast<std::size_t>(off),
                               " sum=%.3fms", tot);
             }
-            log::info("{}", buf);
+            log::info(buf);
         }
     }
 };
