@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -1021,8 +1022,13 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
         });
         return;
     }
+    static const bool no_fuse_wl = []() {
+        const char* v = std::getenv("SEPPIA_S8TC_NO_FUSE_WL");
+        return v != nullptr &&
+               (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+    }();
     const int nslots = m * shape.top_k;
-    const bool wide = (nslots > k_s8tc_m1_max_slots);
+    const bool wide = (nslots > k_s8tc_m1_max_slots) || no_fuse_wl;
     if (wide) {
         CUDA_CHECK(pdl_launch(s8tc_build_worklist_wide_kernel, dim3(1), dim3(256), 0, stream,
                               policy.pdl, idx, nslots, shape.top_k, s.wl));

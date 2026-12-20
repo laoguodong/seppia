@@ -23,7 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <initializer_list>
@@ -32,6 +34,115 @@
 
 namespace seppia::models::qwen4 {
 namespace {
+
+enum FpBucket : int {
+    fp_embed = 0,
+    fp_ple,
+    fp_hc_attn,
+    fp_gdn_proj,
+    fp_gdn_rec,
+    fp_gdn_out,
+    fp_qsa_proj,
+    fp_qsa_attn,
+    fp_qsa_out,
+    fp_hc_mlp,
+    fp_moe_router,
+    fp_moe_s8tc,
+    fp_moe_shared,
+    fp_hc_combine,
+    fp_seal,
+    fp_head,
+    fp_count,
+};
+
+constexpr const char* k_fp_names[fp_count] = {
+    "embed", "ple", "hc_attn", "gdn_proj", "gdn_rec", "gdn_out", "qsa_proj", "qsa_attn",
+    "qsa_out", "hc_mlp", "moe_router", "moe_s8tc", "moe_shared", "hc_combine", "seal", "head",
+};
+
+struct FwdProf {
+    static constexpr int k_max_ev = 640;
+    static constexpr int k_max_rows = 16;
+    bool active = false;
+    bool inited = false;
+    int cur_rows = 0;
+    int n_ev = 0;
+    std::array<cudaEvent_t, k_max_ev> ev{};
+    std::array<int, k_max_ev> bkt{};
+    std::array<double, fp_count> sum[k_max_rows + 1]{};
+    std::array<int, k_max_rows + 1> cnt{};
+
+    void ensure_init() {
+        if (inited) return;
+        for (int i = 0; i < k_max_ev; ++i) CUDA_CHECK(cudaEventCreate(&ev[i]));
+        inited = true;
+    }
+    void begin(int rows, cudaStream_t s) {
+        if (rows < 1 || rows > k_max_rows) {
+            active = false;
+            return;
+        }
+        ensure_init();
+        active = true;
+        cur_rows = rows;
+        n_ev = 0;
+        bkt[0] = -1;
+        CUDA_CHECK(cudaEventRecord(ev[0], s));
+        n_ev = 1;
+    }
+    void mark(int bucket, cudaStream_t s) {
+        if (!active || n_ev >= k_max_ev) return;
+        bkt[n_ev] = bucket;
+        CUDA_CHECK(cudaEventRecord(ev[n_ev], s));
+        ++n_ev;
+    }
+    void end(cudaStream_t s) {
+        if (!active || n_ev < 2) {
+            active = false;
+            return;
+        }
+        (void)s;
+        CUDA_CHECK(cudaEventSynchronize(ev[n_ev - 1]));
+        for (int i = 1; i < n_ev; ++i) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev[i - 1], ev[i]));
+            const int b = bkt[i];
+            if (b >= 0 && b < fp_count) sum[cur_rows][b] += static_cast<double>(ms);
+        }
+        const int n = ++cnt[cur_rows];
+        active = false;
+        if (n == 1 || n == 3 || n == 5 || (n % 10) == 0) {
+            char buf[768];
+            int off = std::snprintf(buf, sizeof(buf), "fwd_prof(rows=%d n=%d):", cur_rows, n);
+            double tot = 0.0;
+            for (int b = 0; b < fp_count && off < static_cast<int>(sizeof(buf)) - 32; ++b) {
+                const double avg = sum[cur_rows][b] / static_cast<double>(n);
+                tot += avg;
+                off += std::snprintf(buf + off, sizeof(buf) - static_cast<std::size_t>(off),
+                                     " %s=%.3f", k_fp_names[b], avg);
+            }
+            if (off < static_cast<int>(sizeof(buf)) - 24) {
+                std::snprintf(buf + off, sizeof(buf) - static_cast<std::size_t>(off),
+                              " sum=%.3fms", tot);
+            }
+            log::info("{}", buf);
+        }
+    }
+};
+
+inline bool fp_enabled() noexcept {
+    static const bool on = env::flag("SEPPIA_FWD_PROF").value_or(false);
+    return on;
+}
+
+inline FwdProf& fp_state() noexcept {
+    static FwdProf s{};
+    return s;
+}
+
+inline void fp_mark(int bucket, cudaStream_t s) {
+    if (fp_enabled() && fp_state().active) fp_state().mark(bucket, s);
+}
 
 bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                       std::initializer_list<const weights::Dense*> ws) {
@@ -1834,11 +1945,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           lw.gdn.norm_w, core_out.data, q8.qs, q8.ds, nullptr,
                           batch_slots->slots_dev, batch_slots->bucket_slots, tokens, banks,
                           c.stream, ba_stride, batch_slots->slot_trees_dev)
-                    : kernels::gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    : (fp_mark(fp_gdn_proj, c.stream),
+                       kernels::gdn::conv1d_recurrent_deferred_norm_gated_q8(
                           shape, qkv_in, qkv_stride, lw.gdn.conv_w, a_ptr, b_ptr, lw.gdn.a_log,
                           lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, z_in, z_stride, lw.gdn.norm_w,
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
-                          deferred->tree_spec, banks, c.stream, ba_stride);
+                          deferred->tree_spec, banks, c.stream, ba_stride));
+            if (batch_slots == nullptr) fp_mark(fp_gdn_rec, c.stream);
         }
         emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write);
         return out;
@@ -2219,6 +2332,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                              k.data, v.data, tokens, rope_pos0, pos_dev, mrope_thw, tree_depth);
             }
             if (fork_idx) state_->join_event.wait(main_stream);
+            fp_mark(fp_qsa_proj, c.stream);
             qsa_prep_idx(c, lw, model_, d, proj, proj.idx_src, q_idx.data, k_idx.data, tokens, pos0,
                          pos_dev, any_sparse, tree_depth);
             if (direct_kv) {
@@ -2274,6 +2388,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                  .block_table = block_table, .max_pages = state_->max_pages_per_slot,
                  .shape = shape, .sms = cfg_.facts.sms},
                 c.stream);
+            fp_mark(fp_qsa_attn, c.stream);
         }
     } else {
         qsa_run_prefill_slices(c, *state_, lw, model_, d, shape, full_idx, proj, slices, is_packed,
@@ -2494,6 +2609,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
         const int32_t* const exec_idx =
             (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
+        fp_mark(fp_moe_router, c.stream);
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
@@ -2567,6 +2683,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                                         0, c.stream, use_pdl);
             }
         }
+        fp_mark(fp_moe_s8tc, c.stream);
         if (!use_sh9) {
             if (fork_shared) {
                 if (!early_aux_fork) {
@@ -2581,6 +2698,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 run_shared();
             }
         }
+        fp_mark(fp_moe_shared, c.stream);
         if (fused_nvfp4_hc_write) {
             kernels::moe::down_nvfp4_bf16tc_hc_write(
                 reinterpret_cast<const uint16_t*>(up_act.data), tokens, exec_idx, top_wts.data,
@@ -2604,6 +2722,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
                       inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
                       model_.rms_norm_eps, c.stream, q8.qs, q8.ds, cvec_dir);
+        fp_mark(fp_hc_combine, c.stream);
         if (hc_cache != nullptr) hc_cache->valid = false;
         return;
     }
@@ -2685,6 +2804,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     if (lw.has_ple) {
         run_ple_layer(c, lw, hc_state, tokens, deferred, ple_tokens_dev, slot_id, prefill_slices,
                       batch_slots);
+        fp_mark(fp_ple, c.stream);
         hc_norm_valid = false;
         hc_q8_valid = false;
         if (hc_cache != nullptr) hc_cache->valid = false;
@@ -2718,6 +2838,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj_ptr, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
                             x_q8_ready, hc_cache);
+        fp_mark(fp_hc_attn, c.stream);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
             hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
@@ -2753,6 +2874,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
             }
             hc_norm_valid = true;
         }
+        fp_mark(lw.full_attn ? fp_qsa_out : fp_gdn_out, c.stream);
     }
 
     {
@@ -2772,6 +2894,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj_ptr, hc_q8_valid, want_mlp_q8, nullptr, 0, -1, x_q8_ready,
                             hc_cache);
+        fp_mark(fp_hc_mlp, c.stream);
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
@@ -2919,6 +3042,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     const int64_t* const pos_dev =
         is_batch ? nullptr : (state_->step_in_dev ? state_->step_in_dev->pos : nullptr);
 
+    if (fp_enabled() && !c.is_measuring() && !is_batch) fp_state().begin(rows, c.stream);
     nn::Tensor<__nv_bfloat16> hc_state =
         (is_batch && rows > k_max_step_rows)
             ? c.alloc<__nv_bfloat16>(rows, hc_dim)
@@ -2964,6 +3088,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
             : -1;
     bool bg_proj_launched = false;
 
+    fp_mark(fp_embed, c.stream);
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   hc_cache.enabled ? nullptr : next_layer_norm_w(il, model_.num_layers, true, rows),
@@ -2981,6 +3106,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 
     if (!is_batch && !c.is_measuring()) seal_step_all_layers(rows, bt0, c.stream);
+    fp_mark(fp_seal, c.stream);
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
     uint16_t* const head_taps = (last_slot >= 0) ? taps_out : nullptr;
@@ -3149,6 +3275,10 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_mapped_dev(), state_->step_out_dev,
                                    sizeof(StepOutDev), cudaMemcpyDefault, c.stream));
     }
+    if (fp_enabled() && fp_state().active) {
+        fp_mark(fp_head, c.stream);
+        fp_state().end(c.stream);
+    }
 }
 
 model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
@@ -3181,7 +3311,7 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
 
     model::GraphCaptureResult replay{};
-    if (allow_graph && graphs_enabled_) {
+    if (allow_graph && graphs_enabled_ && !fp_enabled()) {
         SEPPIA_CHECK(!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr ||
                          state_->ple_active_slot == 0,
                      "qwen4: captured PLE step requires staging slot zero");
