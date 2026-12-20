@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
@@ -2330,8 +2331,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
     const kernels::moe::SharedExpert sh_spec{lw.moe.shared_gate, lw.moe.shared_up,
                                              lw.moe.shared_down, shared_out.data};
+    static const std::optional<bool> sh9_override = env::flag("SEPPIA_USE_SH9");
+    const bool allow_sh9 =
+        sh9_override.has_value()
+            ? *sh9_override
+            : (tokens <= 1 || cfg_.facts.l2_bytes >= (std::size_t{32} << 20));
     const bool use_sh9 =
-        !use_prefill_moe && piggyback_gate && !cache.active() &&
+        allow_sh9 && !use_prefill_moe && piggyback_gate && !cache.active() &&
         kernels::moe::supports_fused_s8tc_shared_decode(lw.moe.experts, sh_spec, tokens, shape);
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
@@ -2810,6 +2816,8 @@ bool Qwen4Runtime::wants_sparse_qsa(int max_kv_tokens) const noexcept {
 }
 
 bool Qwen4Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
+    static const bool ctx_overlap_on = env::flag("SEPPIA_DRAFT_CTX_OVERLAP").value_or(true);
+    if (!ctx_overlap_on) return false;
     if (drafter_ == nullptr || num_taps_ <= 0 || !state_ || !state_->draft_bg_stream) return false;
     const int last_tap = drafter_->last_tap_layer();
     return last_tap >= 0 && last_tap + 1 < model_.num_layers &&

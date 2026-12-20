@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/os.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -1964,6 +1965,191 @@ __device__ __forceinline__ void q4_mma_block_step(uint32_t qx, uint32_t qy, uint
         acc[mb][1] = fmaf(dw.x * xd1, static_cast<float>(d_int[1]), acc[mb][1]);
         acc[mb][2] = fmaf(dw.y * xd0, static_cast<float>(d_int[2]), acc[mb][2]);
         acc[mb][3] = fmaf(dw.y * xd1, static_cast<float>(d_int[3]), acc[mb][3]);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ void q4_mma_block_smem_step(
+    uint32_t qx, uint32_t qy, uint32_t d_bits,
+    const int32_t (&sm_qs)[64][M][9], const float (&sm_d)[64][M], int blk, int rg, int t, int col0,
+    int col1, float& acc0, float& acc1, float& acc2, float& acc3) {
+    const uint32_t a[4] = {
+        static_cast<uint32_t>(__vsub4(static_cast<int>((qx >> 0) & 0x0F0F0F0Fu), 0x08080808)),
+        static_cast<uint32_t>(__vsub4(static_cast<int>((qy >> 0) & 0x0F0F0F0Fu), 0x08080808)),
+        static_cast<uint32_t>(__vsub4(static_cast<int>((qx >> 4) & 0x0F0F0F0Fu), 0x08080808)),
+        static_cast<uint32_t>(__vsub4(static_cast<int>((qy >> 4) & 0x0F0F0F0Fu), 0x08080808)),
+    };
+    const uint32_t b0 = (rg < M) ? static_cast<uint32_t>(sm_qs[blk][rg][t]) : 0u;
+    const uint32_t b1 = (rg < M) ? static_cast<uint32_t>(sm_qs[blk][rg][4 + t]) : 0u;
+    int32_t d_int[4] = {0, 0, 0, 0};
+    seppia::kernels::mma_m16n8k32_s8(d_int, a, b0, b1);
+
+    const float2 dw = __half22float2(*reinterpret_cast<const __half2*>(&d_bits));
+    const float xd0 = (col0 < M) ? sm_d[blk][col0] : 0.0f;
+    const float xd1 = (col1 < M) ? sm_d[blk][col1] : 0.0f;
+    acc0 = fmaf(dw.x * xd0, static_cast<float>(d_int[0]), acc0);
+    acc1 = fmaf(dw.x * xd1, static_cast<float>(d_int[1]), acc1);
+    acc2 = fmaf(dw.y * xd0, static_cast<float>(d_int[2]), acc2);
+    acc3 = fmaf(dw.y * xd1, static_cast<float>(d_int[3]), acc3);
+}
+
+template <int M>
+__global__ void __launch_bounds__(128, 4)
+q4_topk_mma_smem_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, int prefix_vocab,
+                        int top_k, const int32_t* __restrict__ q8_qs,
+                        const float* __restrict__ q8_d, float* __restrict__ stage_vals,
+                        int32_t* __restrict__ stage_ids, int q4_blocks, int total_chunks,
+                        int skip_at_tile, int skip_delta_tiles, uint32_t zero_opaque) {
+    constexpr int k_warps = 4;
+    constexpr int k_threads = k_warps * 32;
+    __shared__ int32_t sm_qs[64][M][9];
+    __shared__ float sm_d[64][M];
+    __shared__ float sm_red[2][k_warps][M][17];
+    __shared__ float sm_vals[M][k_q4_max_top_k];
+    __shared__ int32_t sm_ids[M][k_q4_max_top_k];
+    __shared__ float sm_kth_v[M];
+    __shared__ int32_t sm_kth_i[M];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nblocks = cols >> 5;
+    const int n_pairs = nblocks >> 1;
+    for (int i = tid; i < M * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        sm_vals[pm][pk] = -INFINITY;
+        sm_ids[pm][pk] = 0x7FFFFFFF;
+    }
+    if (tid < M) {
+        sm_kth_v[tid] = -INFINITY;
+        sm_kth_i[tid] = 0x7FFFFFFF;
+    }
+    pdl_wait_fenced(zero_opaque);
+    for (int i = tid; i < nblocks * M * 8; i += k_threads) {
+        const int blk = i / (8 * M);
+        const int rem = i - blk * (8 * M);
+        const int h4 = rem / (4 * M);
+        const int r2 = rem - h4 * (4 * M);
+        sm_qs[blk][r2 >> 2][h4 * 4 + (r2 & 3)] = pdl_ldg_dep_i32(q8_qs + i);
+    }
+    for (int i = tid; i < nblocks * M; i += k_threads) {
+        const int blk = i / M;
+        const int pm = i - blk * M;
+        sm_d[blk][pm] = pdl_ldg_dep_f32(q8_d + i);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int col0 = 2 * t;
+    const int col1 = col0 + 1;
+    const int p0 = (warp * n_pairs) >> 2;
+    const int p1 = ((warp + 1) * n_pairs) >> 2;
+    const int n_tiles = (prefix_vocab + 15) >> 4;
+    const int tile_stride = static_cast<int>(gridDim.x);
+    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const int mi = tid >> 4;
+    const int ri = tid & 15;
+    const int half_w = mi & 1;
+
+    int iter = 0;
+    for (int tile_idx = static_cast<int>(blockIdx.x); tile_idx < n_tiles;
+         tile_idx += tile_stride, ++iter) {
+        const int phys_tile = (skip_at_tile > 0 && tile_idx >= skip_at_tile)
+                                  ? (tile_idx + skip_delta_tiles)
+                                  : tile_idx;
+        const uint8_t* row_base = reinterpret_cast<const uint8_t*>(q4_tiles) +
+                                  static_cast<std::size_t>(phys_tile) *
+                                      static_cast<std::size_t>(nblocks) * k_q4_tile_bytes;
+        const auto* pairs = reinterpret_cast<const Q4BlockTile2K*>(row_base);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (p0 < p1) {
+            uint4 q_cur = load_q4_tile2k_q(&pairs[p0].q[lane], wpol);
+            uint2 d_cur = seppia::kernels::ld_ro_weight_u32x2(&pairs[p0].d[rg]);
+#pragma unroll 4
+            for (int p = p0; p < p1; ++p) {
+                uint4 q_next{};
+                uint2 d_next{};
+                if (p + 1 < p1) {
+                    q_next = load_q4_tile2k_q(&pairs[p + 1].q[lane], wpol);
+                    d_next = seppia::kernels::ld_ro_weight_u32x2(&pairs[p + 1].d[rg]);
+                }
+                q4_mma_block_smem_step<M>(q_cur.x, q_cur.y, d_cur.x, sm_qs, sm_d, p * 2, rg, t,
+                                          col0, col1, acc0, acc1, acc2, acc3);
+                q4_mma_block_smem_step<M>(q_cur.z, q_cur.w, d_cur.y, sm_qs, sm_d, p * 2 + 1, rg, t,
+                                          col0, col1, acc0, acc1, acc2, acc3);
+                q_cur = q_next;
+                d_cur = d_next;
+            }
+        }
+
+        const int st = iter & 1;
+        if (col0 < M) {
+            sm_red[st][warp][col0][rg] = acc0;
+            sm_red[st][warp][col0][rg + 8] = acc2;
+        }
+        if (col1 < M) {
+            sm_red[st][warp][col1][rg] = acc1;
+            sm_red[st][warp][col1][rg + 8] = acc3;
+        }
+        __syncthreads();
+
+        const int r0 = tile_idx * 16;
+        const int row_id = r0 + ri;
+        const bool active = (mi < M) && (row_id < prefix_vocab);
+        const float sum = active ? ((sm_red[st][0][mi][ri] + sm_red[st][1][mi][ri]) +
+                                    (sm_red[st][2][mi][ri] + sm_red[st][3][mi][ri]))
+                                 : -INFINITY;
+        const bool beat =
+            active && seppia::kernels::common::topk_better(sum, row_id, sm_kth_v[mi], sm_kth_i[mi]);
+        const uint32_t hit = __ballot_sync(0xFFFFFFFFu, beat);
+        if (hit != 0u) {
+            if (active) sm_red[st][0][mi][ri] = sum;
+            __syncwarp();
+            const uint32_t m_bits = (hit >> (half_w * 16)) & 0xFFFFu;
+            if (ri == 0 && m_bits != 0u) {
+                uint32_t bits = m_bits;
+                while (bits != 0u) {
+                    const int k_idx = __ffs(static_cast<int>(bits)) - 1;
+                    bits &= (bits - 1u);
+                    seppia::kernels::common::insert_topk_smem(sm_vals[mi], sm_ids[mi], top_k,
+                                                              sm_red[st][0][mi][k_idx], r0 + k_idx);
+                }
+                sm_kth_v[mi] = sm_vals[mi][top_k - 1];
+                sm_kth_i[mi] = sm_ids[mi][top_k - 1];
+            }
+        }
+    }
+
+    __syncthreads();
+    pdl_launch_dependents();
+
+    const int active_blocks = static_cast<int>(gridDim.x);
+    for (int i = tid; i < M * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        const std::size_t off =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
+             static_cast<std::size_t>(blockIdx.x)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[off] = sm_vals[pm][pk];
+        stage_ids[off] = sm_ids[pm][pk];
+    }
+    for (int pad_chunk = active_blocks + static_cast<int>(blockIdx.x); pad_chunk < q4_blocks;
+         pad_chunk += active_blocks) {
+        for (int i = tid; i < M * top_k; i += k_threads) {
+            const int pm = i / top_k;
+            const int pk = i - pm * top_k;
+            const std::size_t off =
+                (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
+                 static_cast<std::size_t>(pad_chunk)) *
+                    static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(pk);
+            stage_vals[off] = -INFINITY;
+            stage_ids[off] = 0x7FFFFFFF;
+        }
     }
 }
 
@@ -4999,11 +5185,25 @@ void launch_q4_topk_ksplit(const Q4BlockTile* q4_tiles, int k, int prefix_vocab,
                           skip_delta_tiles, 0u));
 }
 
+template <int M>
+void launch_q4_topk_smem_m(const Q4BlockTile* q4_tiles, int k, int prefix_vocab, int top_k,
+                           const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                           int32_t* stage_ids, int q4_blocks, int total_chunks, int skip_at_tile,
+                           int skip_delta_tiles, Stream stream) {
+    const int active_blocks = pick_q4_wave_blocks(prefix_vocab, q4_blocks, 1);
+    CUDA_CHECK(pdl_launch(q4_topk_mma_smem_kernel<M>, dim3(static_cast<unsigned>(active_blocks)),
+                          dim3(128), 0, stream, pdl_device_enabled(), q4_tiles, k, prefix_vocab,
+                          top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, q4_blocks, total_chunks,
+                          skip_at_tile, skip_delta_tiles, 0u));
+}
+
 template <int MM>
 void prewarm_topk_m() noexcept {
     (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(s8tc_q6k_hot_tail_topk_kernel<MM>),
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if constexpr (MM >= 2) {
+        (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(q4_topk_mma_smem_kernel<MM>),
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         (void)cudaFuncSetAttribute(
             reinterpret_cast<const void*>(
                 q6k_topk_mma_cpasync_kernel<MM, 1, false, seppia::kernels::l2::Evict::first>),
@@ -5059,7 +5259,23 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
         const dim3 qgrid(static_cast<unsigned>((chunk * nblocks + 3) / 4));
         CUDA_CHECK(pdl_launch(quantize_x_q8_1_dflash2_kernel<true>, qgrid, dim3(128), 0, stream,
                               pdl, x_p, chunk, k, nblocks, qs_p, d_p, 0u));
-        if (chunk <= 8) {
+        static const bool use_q4_smem = env::flag("SEPPIA_DFLASH2_Q4_SMEM").value_or(true);
+        if (use_q4_smem && chunk >= 2 && chunk <= 8 && nblocks <= 64 && (nblocks & 1) == 0) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                cap_status == cudaStreamCaptureStatusNone) {
+                prewarm_topk_attributes();
+            }
+            switch (chunk) {
+                case 2: launch_q4_topk_smem_m<2>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 3: launch_q4_topk_smem_m<3>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 4: launch_q4_topk_smem_m<4>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 5: launch_q4_topk_smem_m<5>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 6: launch_q4_topk_smem_m<6>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 7: launch_q4_topk_smem_m<7>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+                case 8: launch_q4_topk_smem_m<8>(tiles, k, prefix_vocab, top_k, qs_p, d_p, sv_p, si_p, q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles, stream); break;
+            }
+        } else if (chunk <= 8) {
             launch_q4_topk_ksplit<1>(tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p,
                                      q4_blocks, total_chunks, skip_at_tile, skip_delta_tiles,
                                      stream);

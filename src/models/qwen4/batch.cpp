@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
@@ -263,7 +264,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         const bool sparse_qsa = wants_sparse_qsa(slot0.seq_tokens + 1);
         const StepGraphKey key{1, head_kind, StepKind::linear_decode,
                                current_step_flags(paged, sparse_qsa, false), 1};
-        const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
+        static const bool batch_ple_graph = env::flag("SEPPIA_BATCH_PLE_GRAPH").value_or(true);
+        const bool allow_graph =
+            effective_req.allow_graph && (batch_ple_graph || !state_->has_ple || use_uva_ple);
         if (graphs_enabled_ && !allow_graph) {
             perf::state().note("batch_graph_bypass",
                                !effective_req.allow_graph ? "disabled by request" : "PLE without UVA");
@@ -611,7 +614,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     }
     const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags,
                            static_cast<uint8_t>(capture_slots)};
-    const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
+    static const bool batch_ple_graph = env::flag("SEPPIA_BATCH_PLE_GRAPH").value_or(true);
+    const bool allow_graph =
+        effective_req.allow_graph && (batch_ple_graph || !state_->has_ple || use_uva_ple);
     if (graphs_enabled_ && !allow_graph) {
         perf::state().note("batch_graph_bypass",
                            !effective_req.allow_graph ? "disabled by request" : "PLE without UVA");

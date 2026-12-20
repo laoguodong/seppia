@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "models/common/logprob_capture.h"
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -325,6 +328,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     std::array<int32_t, k_max_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_step_rows + 1> committed{};
+    static const bool stage_prof = env::flag("SEPPIA_STAGE_PROF").value_or(false);
+    double sp_verify_ms = 0.0, sp_commit_ms = 0.0, sp_adv_ms = 0.0;
+    int sp_rounds = 0, sp_rows = 0, sp_acc = 0;
+    auto log_stage_prof = [&](const char* tag) {
+        if (!stage_prof || sp_rounds <= 0) return;
+        char buf[256];
+        std::snprintf(
+            buf, sizeof(buf),
+            "%s: n=%d avg_rows=%.2f avg_acc=%.2f verify=%.2fms commit=%.2fms adv=%.2fms sum=%.2fms",
+            tag, sp_rounds, static_cast<double>(sp_rows) / sp_rounds,
+            static_cast<double>(sp_acc) / sp_rounds, sp_verify_ms / sp_rounds,
+            sp_commit_ms / sp_rounds, sp_adv_ms / sp_rounds,
+            (sp_verify_ms + sp_commit_ms + sp_adv_ms) / sp_rounds);
+        log::info(buf);
+    };
 
     auto stage_deferred_in = [&](int round_pos, int next_bank, int active_rows) -> StepInDev& {
         wait_step_in_consumed();
@@ -687,6 +705,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             cuda::sync_download(stream_.get());
             const auto sync_now = std::chrono::steady_clock::now();
+            if (stage_prof) {
+                sp_verify_ms +=
+                    std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
+                sp_rows += tree_m;
+            }
             harvest_tree_meta_after_sync();
             if (replay.status != model::GraphReplay::captured) {
                 const double verify_ms =
@@ -978,6 +1001,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     weights_->spill_moe->stats().miss_frac_ema);
             }
             const auto sync_now = std::chrono::steady_clock::now();
+            if (stage_prof) {
+                sp_verify_ms +=
+                    std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
+                sp_rows += exec_rows;
+            }
             harvest_tree_meta_after_sync();
             if (replay.status != model::GraphReplay::captured) {
                 const double verify_ms =
@@ -1056,6 +1084,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         state_->pending_gdn.solo_commit = round_gdn_commit;
         state_->pending_gdn.head_map = gdn_hm;
 
+        const auto sp_commit_t0 =
+            stage_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (!use_mega) {
             if (is_tree) {
                 *state_->host_flush_tree_commit_pinned = round_gdn_commit;
@@ -1066,6 +1096,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             commit_solo_non_gdn_deferred(keep_acc + 1, round_pos, is_tree, need_dflash_taps,
                                          stream_.get());
+        }
+        if (stage_prof) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            sp_commit_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - sp_commit_t0)
+                                .count();
         }
 
         shift_slot_ple_prev(
@@ -1113,10 +1149,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 std::span<const int16_t>(round_gdn_commit.path,
                                          static_cast<std::size_t>(round_len)));
         }
+        const auto sp_adv_t0 =
+            stage_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
+        if (stage_prof) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_.get()));
+            sp_adv_ms += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - sp_adv_t0)
+                             .count();
+            sp_rounds += 1;
+            sp_acc += keep_round_acc;
+            if ((sp_rounds % 20) == 0) log_stage_prof("stage_prof");
+        }
         queue_tree_meta(prop);
 
         if ((on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
@@ -1127,6 +1174,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
     }
 
+    log_stage_prof("stage_prof_end");
     return stats;
 }
 
