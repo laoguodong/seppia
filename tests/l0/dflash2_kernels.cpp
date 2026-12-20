@@ -668,6 +668,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         out.toks.resize(static_cast<std::size_t>(p.max_tokens));
         CUDA_CHECK(cudaMemcpy(out.toks.data(), p.tokens_dev, out.toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(&out.cnt, p.count_dev, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        out.toks.resize(static_cast<std::size_t>(std::max(0, out.cnt)));
         if (tree_mode) {
             SEPPIA_TEST_CHECK(p.tree_spec_dev != nullptr);
             CUDA_CHECK(cudaMemcpy(&out.tree, p.tree_spec_dev, sizeof(out.tree), cudaMemcpyDeviceToHost));
@@ -679,7 +680,6 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         for (const int32_t token : out.toks) std::fprintf(stderr, " %d", token);
         std::fprintf(stderr, "\n");
     };
-
     std::size_t vram_i8_heap = 0;
     ProposeOut vram_i8_out{};
     for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::int4}) {
@@ -763,7 +763,6 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
                              static_cast<int>(fmt), tree ? 1 : 0);
                 print_proposal("vram-graph", v);
                 print_proposal("host-graph", h);
-
                 DFlash2 v_eager(vs, ctx.facts, false, tmp.path(), shared, 64,
                                 ctx.stream.get());
                 DFlash2 h_eager(hs, ctx.facts, false, tmp.path(), shared, 64,
